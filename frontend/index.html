@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Platform: trendy i strategia marketingowa</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Agent Platform</div>
+    <span id="provider-badge" class="badge">…</span>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <h2>Agenci</h2>
+      <ul id="agent-list" class="agent-list"></ul>
+      <h2>Historia</h2>
+      <ul id="run-list" class="run-list"></ul>
+    </aside>
+
+    <main class="main">
+      <section id="agent-header" class="agent-header"></section>
+
+      <form id="task-form" class="card form">
+        <div id="templates" class="chips"></div>
+
+        <label>Zadanie
+          <textarea id="query" rows="3" required placeholder="Np. Jakie trendy rosną w mojej kategorii i jak rozdzielić budżet na Q1?"></textarea>
+        </label>
+
+        <div class="grid">
+          <label>Marka<input id="brand" placeholder="np. Moja Marka"></label>
+          <label>Rynek<input id="market" placeholder="np. Polska, online"></label>
+          <label>Horyzont<input id="horizon" placeholder="np. 3 miesiące"></label>
+          <label>Budżet<input id="budget" placeholder="np. 20 000 PLN / mies."></label>
+        </div>
+
+        <label>Uwagi<input id="notes" placeholder="Cokolwiek, co agent powinien wiedzieć"></label>
+
+        <details>
+          <summary>Dane (opcjonalnie, JSON)</summary>
+          <textarea id="data" rows="5" spellcheck="false" placeholder='{"series": [{"period": "2026-09", "value": 120}, {"period": "2026-10", "value": 150}]}'></textarea>
+        </details>
+
+        <div class="actions">
+          <button id="run-btn" type="submit">Uruchom analizę</button>
+          <span id="status" class="status"></span>
+        </div>
+      </form>
+
+      <section id="result"></section>
+    </main>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
