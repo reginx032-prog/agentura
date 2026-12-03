@@ -22,6 +22,8 @@
   --ok-soft: #ecfdf3;
   --warn-soft: #fffaeb;
   --danger-soft: #fef3f2;
+  --industry: #6d28d9;
+  --industry-soft: #f5f3ff;
   --radius: 10px;
   --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
   color-scheme: light dark;
@@ -47,6 +49,8 @@
     --ok-soft: #10261d;
     --warn-soft: #2b2112;
     --danger-soft: #2d1716;
+    --industry: #d8b4fe;
+    --industry-soft: #2a1d3f;
   }
 }
 
@@ -250,6 +254,10 @@ details > summary { cursor: pointer; }
 .kind-conclusion { color: var(--ok); border-color: currentColor; }
 .kind-assumption { color: var(--medium); border-color: currentColor; }
 .kind-user_data { color: var(--text); }
+/* Where a source comes from: the mother (every agent), an industry level, the user */
+.origin-base { color: var(--accent); border-color: currentColor; background: var(--accent-soft); }
+.origin-industry { color: var(--industry); border-color: currentColor; background: var(--industry-soft); }
+.origin-user { color: var(--text); background: var(--surface-2); }
 
 /* ------------------------------------------------------------ analysis */
 
@@ -387,7 +395,10 @@ pre.code {
 .status-needs_connection { border-left: 4px solid var(--medium); }
 .status-unavailable { border-left: 4px solid var(--border-strong); }
 .source-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.source-head h3 { flex: 1 1 auto; margin: 0; font-size: 15px; min-width: 0; overflow-wrap: anywhere; }
+.source-head h3, .source-head h4 { flex: 1 1 auto; margin: 0; font-size: 15px; min-width: 0; overflow-wrap: anywhere; }
+.agent-summary { margin: 0 0 12px; }
+.agent-summary p { margin: 0; }
+.agent-summary p + p { margin-top: 2px; }
 
 .provider-list, .conn-list, .us-list, .session-list, .mem-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .provider, .conn, .session {
@@ -399,7 +410,11 @@ pre.code {
 .provider h3 { margin: 0 0 4px; font-size: 15px; }
 .session.is-current { border-color: var(--ok); }
 
+.account-group + .account-group { margin-top: 24px; }
+.account-group > .subheading { margin: 16px 0 2px; }
+.account-group > p { margin: 0 0 10px; }
 .account-list { display: grid; gap: 14px; }
+.tool-list code { overflow-wrap: anywhere; }
 .account > p { margin: 6px 0; }
 .account:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .account-form { margin-top: 10px; }

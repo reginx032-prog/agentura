@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from ..tools import ServerTool
 from .base import DataSource, SourceKind
+
+if TYPE_CHECKING:
+    from ..models import AgentProfile
 
 
 class WebSource(DataSource):
@@ -39,6 +42,13 @@ class WebSource(DataSource):
         self.fetch = fetch
         self.fetch_max_uses = fetch_max_uses
         self.fetch_max_content_tokens = fetch_max_content_tokens
+
+    @classmethod
+    def for_agent(cls, profile: "AgentProfile") -> "WebSource | None":
+        """Configured by the profile (cheap, holds no connections), so not shared."""
+        if not profile.web_search:
+            return None
+        return cls(search_max_uses=profile.web_search_max_uses, fetch=profile.web_fetch)
 
     def server_tools(self) -> list[ServerTool]:
         tools = [

@@ -215,9 +215,34 @@ def test_one_paid_run_per_user_at_a_time():
     assert r.status_code == 429
 
 
-def test_gui_is_served():
+def test_request_urls_of_connectors_stay_out_of_the_logs():
+    import logging
+
+    from webapi.app import quiet_http_logs
+
+    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore")]
+    before = [logger.level for logger in loggers]
+    try:
+        for logger in loggers:
+            logger.setLevel(logging.NOTSET)
+        quiet_http_logs()  # app_factory runs it: httpx logs every request URL (ids, Meta's proof) at INFO
+        assert all(logger.getEffectiveLevel() == logging.WARNING for logger in loggers)
+    finally:
+        for logger, level in zip(loggers, before):
+            logger.setLevel(level)
+
+
+def test_gui_is_served_and_always_revalidated():
     c = make_client()
-    assert "Agent Platform" in c.get("/").text
+    page = c.get("/")
+    assert "Agent Platform" in page.text
+    # ES modules import each other by name: a stale cached module would break the GUI after an update
+    for path in ("/", "/app.js", "/views/sources.js", "/styles.css"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+        etag = r.headers.get("etag")
+        if etag:
+            assert c.get(path, headers={"If-None-Match": etag}).status_code == 304, path
 
 
 # ---------------------------------------------------------------------------

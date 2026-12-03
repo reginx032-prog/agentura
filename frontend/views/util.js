@@ -123,6 +123,12 @@ export function plural(n, one, few, many) {
   return d >= 2 && d <= 4 && !(dd >= 12 && dd <= 14) ? few : many;
 }
 
+/** ["A", "B", "C"] -> "A, B i C" (Polish "and" before the last item). */
+export function joinList(items) {
+  const xs = Array.isArray(items) ? items.map(String) : [];
+  return xs.length > 1 ? `${xs.slice(0, -1).join(", ")} i ${xs[xs.length - 1]}` : xs.join("");
+}
+
 export function shorten(text, max) {
   const s = String(text ?? "");
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
@@ -161,6 +167,9 @@ export const SOURCE_KIND = {
   memory: "pamięć agenta",
 };
 export const SOURCE_STATUS = { ready: "gotowe", needs_connection: "wymaga połączenia", unavailable: "niedostępne" };
+// Where an agent's source comes from. Fallbacks: the server's origin_label wins
+// ("Agent matka", the industry level's name such as "E-commerce", "Twoje źródło")
+export const SOURCE_ORIGIN = { base: "Agent matka", industry: "Branżowe", user: "Twoje źródło" };
 export const MEMORY_KIND = { fact: "fakt", conclusion: "wniosek", assumption: "założenie", user_data: "dane klienta" };
 // Adjectives agreeing with "połączenie" (neuter), like the server's own texts ("Dostęp został cofnięty")
 export const CONNECTION_STATUS = { active: "aktywne", expired: "wygasłe", revoked: "cofnięte", error: "błąd" };

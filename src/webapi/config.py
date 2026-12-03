@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agentcore.sources.meta_ads import DEFAULT_GRAPH_VERSION
+
 ROOT = Path(__file__).resolve().parents[2]
 ENVIRONMENTS = {"development", "test", "production"}
 RUN_ACCESS = {"all", "admins"}
@@ -120,7 +122,9 @@ class Settings:
     google_client_secret: str | None = field(default_factory=lambda: _env("GOOGLE_OAUTH_CLIENT_SECRET"), repr=False)
     meta_app_id: str | None = field(default_factory=lambda: _env("META_APP_ID"))
     meta_app_secret: str | None = field(default_factory=lambda: _env("META_APP_SECRET"), repr=False)
-    meta_graph_version: str = field(default_factory=lambda: _env("META_GRAPH_VERSION", "v23.0") or "v23.0")
+    meta_graph_version: str = field(
+        default_factory=lambda: _env("META_GRAPH_VERSION", DEFAULT_GRAPH_VERSION) or DEFAULT_GRAPH_VERSION
+    )
 
     frontend_dir: Path = field(default_factory=lambda: ROOT / "frontend")
 

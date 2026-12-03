@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from .memory import MemoryStore
+    from .sources.credentials import AccessToken
 
 
 @dataclass
@@ -28,6 +30,11 @@ class ToolContext:
     # This run's user's stored credentials for an account source (connectors
     # read them here at call time; source instances are shared, never per user)
     credentials: Callable[[str], dict[str, str] | None] | None = None
+    # A fresh OAuth access token of this run's user for an account source;
+    # raises sources.credentials.CredentialError when there is none
+    access_token: Callable[[str], "AccessToken"] | None = None
+    # The run's reference date ("today" in the agent's time zone)
+    today: date | None = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Any]

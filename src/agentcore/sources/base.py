@@ -6,9 +6,12 @@ A DataSource bundles what the model needs to use one origin of data:
     provider, e.g. web search),
   * a status for a given user (ready / needs a connected account / unavailable).
 
-Every industry agent inherits the mother's default sources; a profile can
-narrow them down (AgentProfile.data_sources) and an industry agent can add
-its own (BaseAgent.industry_sources()).
+Agents declare the source classes they add (BaseAgent.sources): every agent
+inherits the mother's sources (web, public statistics, Google, Meta), each
+industry class adds its own on top (e.g. shops for e-commerce, Otomoto for
+automotive), and a profile can narrow the mother's ones down
+(AgentProfile.data_sources). DataSource.for_agent() makes the instance an agent
+uses: by default one shared instance per process, so HTTP caches serve every run.
 
 Contract for source tools: return `source_result(...)` so every number the
 model receives carries its provenance (name, kind, URL to cite, date).
@@ -16,17 +19,24 @@ model receives carries its provenance (name, kind, URL to cite, date).
 
 from __future__ import annotations
 
+import re
 from abc import ABC
 from datetime import date
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar
+from threading import Lock
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from pydantic import BaseModel
 
 from ..tools import ServerTool, Tool
 
 if TYPE_CHECKING:
+    from ..models import AgentProfile
     from .credentials import CredentialStore
+
+S = TypeVar("S", bound="DataSource")
+
+SOURCE_ID = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 
 
 class SourceKind(str, Enum):
@@ -55,6 +65,10 @@ class SourceInfo(BaseModel):
     status: SourceStatus
     requires_credentials: bool
     homepage: str
+    # Where the agent got it from: "base" (the mother), "industry" (an industry class), "user".
+    # Set by BaseAgent.source_infos(); a source alone does not know which agent uses it.
+    origin: str | None = None
+    origin_label: str | None = None  # e.g. "Agent matka", "E-commerce", "Twoje źródło"
 
 
 class DataSource(ABC):
@@ -67,6 +81,25 @@ class DataSource(ABC):
     capabilities: ClassVar[list[str]] = []
     homepage: ClassVar[str] = ""
     requires_credentials: ClassVar[bool] = False
+
+    @classmethod
+    def definition_problems(cls) -> list[str]:
+        """What keeps this class from being declared by an agent (empty when it is fine)."""
+        problems = [f"missing class attribute {a!r}" for a in ("id", "name", "kind", "description") if not getattr(cls, a, None)]
+        source_id = getattr(cls, "id", None)
+        if isinstance(source_id, str) and not SOURCE_ID.fullmatch(source_id):
+            problems.append(f"id {source_id!r} must match {SOURCE_ID.pattern}")
+        return problems
+
+    @classmethod
+    def for_agent(cls, profile: "AgentProfile") -> "DataSource | None":
+        """The instance an agent with this profile uses; None leaves the source out.
+
+        Default: one instance per process (shared_instance), so a source's HTTP cache
+        and rate-limit state serve every agent and run. Override when the instance
+        depends on the profile (WebSource) or when the source must sit out.
+        """
+        return shared_instance(cls)
 
     def tools(self) -> list[Tool]:
         """Local tools the model may call when the source is ready."""
@@ -92,6 +125,20 @@ class DataSource(ABC):
         )
 
 
+_shared: dict[type, "DataSource"] = {}
+_shared_lock = Lock()
+
+
+def shared_instance(cls: type[S]) -> S:
+    """The process-wide instance of a source class, created on first use."""
+    with _shared_lock:
+        instance = _shared.get(cls)
+        if instance is None:
+            instance = cls()
+            _shared[cls] = instance
+        return instance  # type: ignore[return-value]
+
+
 def source_result(
     source: DataSource,
     *,
@@ -104,6 +151,7 @@ def source_result(
     `url` should be the most human-checkable address of the data (a dataset
     page or the exact API query), so the model can cite it in report.sources.
     """
+    # Notes before data: if the platform ever has to cut an oversized result, the caveats survive
     return {
         "source": {
             "id": source.id,
@@ -112,6 +160,6 @@ def source_result(
             "url": url,
             "retrieved": date.today().isoformat(),
         },
-        "data": data,
         "notes": notes or [],
+        "data": data,
     }

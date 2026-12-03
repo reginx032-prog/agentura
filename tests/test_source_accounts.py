@@ -1,4 +1,9 @@
-"""Account sources skeleton: statuses, credentials, info. Fully offline (the module never calls the network)."""
+"""Account sources of every registered agent: the mother's (Google, Meta) and the industry ones (shops).
+
+Contract checks: statuses, credentials, info, tool naming. Offline: nothing here
+calls the network. What each implemented connector does with its API is tested
+in tests/test_connector_*.py.
+"""
 
 from __future__ import annotations
 
@@ -8,28 +13,30 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from agentcore.sources import HttpJson, InMemoryCredentialStore, SourceInfo, SourceKind, SourceStatus
-from agentcore.sources.accounts import (
-    ACCOUNT_SOURCES,
-    AccountSource,
-    AccountSourceInfo,
-    CredentialField,
-    GA4Source,
-    GoogleAdsSource,
-    MetaAdsSource,
-    ShopifySource,
-    WooCommerceSource,
-)
-from agentcore.tools import Tool
+import industry_agents  # noqa: F401  (registers the industry agents and their sources)
+from agentcore import registry
+from agentcore.memory import InMemoryStore
+from agentcore.sources import InMemoryCredentialStore, SourceInfo, SourceKind, SourceStatus
+from agentcore.sources.accounts import AccountSource, AccountSourceInfo, CredentialField
+from agentcore.sources.api import ApiClient
+from agentcore.sources.credentials import AccessToken
+from agentcore.sources.google_ads import GoogleAdsSource
+from agentcore.sources.google_analytics import GA4Source
+from agentcore.sources.meta_ads import MetaAdsSource
+from agentcore.tools import Tool, ToolContext, ToolError
+from industry_agents.sources.shops import ShopifySource, WooCommerceSource
 
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
-EXPECTED_IDS = ["ga4", "google_ads", "meta_ads", "shopify", "woocommerce", "prestashop"]
+ACCOUNT_SOURCES = registry.account_sources()
+EXPECTED_IDS = ["ga4", "google_ads", "search_console", "meta_ads", "shopify", "woocommerce", "prestashop"]
+MOTHER_ACCOUNT_IDS = ["ga4", "google_ads", "search_console", "meta_ads"]
 
 # Values that must be masked in the GUI and never reach the model
 EXPECTED_SECRETS = {
     "ga4": {"oauth_refresh_token", "service_account_json"},
     "google_ads": {"oauth_refresh_token"},  # developer tokens were sunset on 2026-09-09
+    "search_console": {"oauth_refresh_token"},
     "meta_ads": {"access_token", "system_user_token"},
     "shopify": {"oauth_refresh_token", "access_token"},
     "woocommerce": {"consumer_key", "consumer_secret"},
@@ -41,6 +48,7 @@ EXPECTED_PERMISSIONS = {
     ("ga4", "oauth_refresh_token"): ["analytics.readonly"],
     ("ga4", "service_account_json"): ["Viewer"],
     ("google_ads", "oauth_refresh_token"): ["adwords"],
+    ("search_console", "oauth_refresh_token"): ["webmasters.readonly"],
     ("meta_ads", "access_token"): ["ads_read"],
     ("shopify", "access_token"): [
         "read_orders",
@@ -65,6 +73,7 @@ EXPECTED_PERMISSIONS = {
 EXPECTED_IDENTIFIERS = {
     "ga4": "property_id",
     "google_ads": "customer_id",
+    "search_console": "site_url",
     "meta_ads": "ad_account_id",
     "shopify": "shop_domain",
     "woocommerce": "store_url",
@@ -75,6 +84,7 @@ EXPECTED_IDENTIFIERS = {
 EXPECTED_DESTINATIONS = {
     "ga4": (),
     "google_ads": (),
+    "search_console": (),
     "meta_ads": (),
     "shopify": ("shop_domain",),
     "woocommerce": ("store_url",),
@@ -107,19 +117,33 @@ def dummy_tool(name: str) -> Tool:
     )
 
 
-def test_six_sources_with_unique_ids():
+def complete_status(cls: type[AccountSource]) -> SourceStatus:
+    """The status with every needed credential stored."""
+    return SourceStatus.ready if cls.implemented else SourceStatus.unavailable
+
+
+def test_account_sources_with_unique_ids():
     ids = [cls.id for cls in ACCOUNT_SOURCES]
     assert ids == EXPECTED_IDS
     assert len(set(ids)) == len(ids)
     assert all(re.fullmatch(r"[a-z0-9_]+", i) for i in ids)
 
 
+def test_the_mother_brings_google_and_meta_and_e_commerce_adds_the_shops():
+    origins = {cls.id: registry.source_origin(cls.id) for cls in ACCOUNT_SOURCES}
+    assert [i for i, o in origins.items() if o == ("base", "Agent matka")] == MOTHER_ACCOUNT_IDS
+    assert [i for i, o in origins.items() if o == ("industry", "E-commerce")] == ["shopify", "woocommerce", "prestashop"]
+    providers = {cls.id: cls.oauth.provider for cls in ACCOUNT_SOURCES if cls.id in MOTHER_ACCOUNT_IDS}
+    assert providers == {"ga4": "google", "google_ads": "google", "search_console": "google", "meta_ads": "meta"}
+
+
 @each_source
 def test_class_attributes_are_complete(cls):
     assert cls.kind == SourceKind.account
     assert cls.requires_credentials is True
-    assert cls.implemented is False
-    assert cls.name and cls.capabilities and cls.planned_tools and cls.credential_fields
+    assert cls.definition_problems() == []
+    assert cls.name and cls.capabilities and cls.credential_fields
+    assert cls.implemented or cls.planned_tools  # a skeleton says what it will offer
     assert cls.homepage.startswith("https://") and cls.docs_url.startswith("https://")
     # Read by the model in the prompt: keep it compact, and name the limits
     assert 200 <= len(cls.description) <= 650
@@ -141,7 +165,7 @@ def test_status_for_none_partial_and_complete_credentials(cls):
     assert source.status("u1", store) == SourceStatus.needs_connection
 
     store.set("u1", cls.id, full)
-    assert source.status("u1", store) == SourceStatus.unavailable  # connector not built yet
+    assert source.status("u1", store) == complete_status(cls)
     assert source.status("u2", store) == SourceStatus.needs_connection  # credentials are per user
 
 
@@ -163,16 +187,25 @@ def test_ready_only_when_implemented_and_connected():
 
 
 @each_source
-def test_no_tools_until_implemented(cls):
+def test_tools_only_when_implemented(cls):
     source = cls()
-    assert source.tools() == []
     assert source.server_tools() == []
+    tools = source.tools()
+    if not cls.implemented:
+        assert tools == []
+        return
+    names = [t.name for t in tools]
+    assert names and len(names) == len(set(names))
+    for t in tools:
+        assert t.name.startswith(f"{cls.id}_") and TOOL_NAME.fullmatch(t.name), t.name
+        assert t.description.strip() and t.input_schema.get("type") == "object"
+        assert t.input_schema.get("additionalProperties") is False, t.name  # the model cannot smuggle extra keys
 
 
 def test_draft_connector_tools_stay_hidden():
-    class Draft(GA4Source):  # tools written, but implemented is still False
+    class Draft(ShopifySource):  # tools written, but implemented is still False
         def connector_tools(self) -> list[Tool]:
-            return [dummy_tool("ga4_metric_series")]
+            return [dummy_tool("shopify_sales_series")]
 
     assert Draft().tools() == []
 
@@ -214,7 +247,7 @@ def test_google_ads_does_not_ask_for_sunset_developer_token():
     assert source.status("u1", store) == SourceStatus.needs_connection  # a stale developer token is not enough
     assert source.info("u1", store).missing_credentials == ["oauth_refresh_token"]
     store.set("u1", "google_ads", {"customer_id": "1234567890", "oauth_refresh_token": "test-oauth"})
-    assert source.status("u1", store) == SourceStatus.unavailable
+    assert source.status("u1", store) == complete_status(GoogleAdsSource)
 
 
 def test_shopify_accepts_platform_app_install_or_legacy_custom_app_token():
@@ -255,7 +288,7 @@ def test_ga4_needs_property_and_either_oauth_or_service_account():
     assert GA4Source.missing_credentials({"service_account_json": "{}"}) == ["property_id"]
     store = InMemoryCredentialStore()
     store.set("u1", "ga4", {"property_id": "123456789", "service_account_json": "{}"})
-    assert GA4Source().status("u1", store) == SourceStatus.unavailable
+    assert GA4Source().status("u1", store) == complete_status(GA4Source)
 
 
 @each_source
@@ -277,11 +310,12 @@ def test_info_fields(cls):
     assert info.missing_credentials == cls.missing_credentials(None)
     assert info.planned_tools == cls.planned_tools
     assert info.docs_url == cls.docs_url
-    assert info.implemented is False
+    assert info.implemented is cls.implemented
+    assert [line.partition(":")[0] for line in info.tools] == [t.name for t in cls().tools()]
 
     store.set("u1", cls.id, complete_values(cls))
     connected = cls().info("u1", store)
-    assert connected.status == SourceStatus.unavailable
+    assert connected.status == complete_status(cls)
     assert connected.missing_credentials == []
 
 
@@ -292,7 +326,7 @@ def test_info_never_exposes_stored_values(cls):
     stored = {f.key: f"STORED{i}MARKER" for i, f in enumerate(cls.credential_fields)}
     store.set("u1", cls.id, stored)
     info = cls().info("u1", store)
-    assert info.status == SourceStatus.unavailable and info.missing_credentials == []
+    assert info.status == complete_status(cls) and info.missing_credentials == []
     dumped = info.model_dump_json()
     assert "MARKER" not in dumped
     assert "STORED" not in dumped
@@ -352,17 +386,59 @@ def test_planned_tool_names_follow_the_contract(cls):
 
 
 @each_source
-def test_accepts_injected_http_and_never_touches_network(cls):
+def test_status_and_info_never_touch_the_network(cls):
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
         return httpx.Response(500)
 
-    source = cls(HttpJson(transport=httpx.MockTransport(handler), retry_delay=0))
+    source = cls(ApiClient(transport=httpx.MockTransport(handler), retry_delay=0))
     store = InMemoryCredentialStore()
     store.set("u1", cls.id, complete_values(cls))
     source.status("u1", store)
     source.info("u1", store)
     source.tools()
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Helpers connector tools use
+# ---------------------------------------------------------------------------
+
+
+def tool_ctx(store: InMemoryCredentialStore | None, user_id: str | None = "u1") -> ToolContext:
+    return ToolContext(
+        agent_id="a",
+        run_id="r",
+        user_id=user_id,
+        memory=InMemoryStore(),
+        credentials=(lambda sid: store.get(user_id, sid)) if store is not None else None,
+        access_token=(lambda sid: store.access_token(user_id, sid)) if store is not None else None,
+    )
+
+
+def test_credential_values_name_what_is_missing_in_polish():
+    source = WooCommerceSource()
+    with pytest.raises(ToolError, match="brakuje danych dostępowych.*zakładce Źródła"):
+        source.credential_values(tool_ctx(None))
+    store = InMemoryCredentialStore()
+    store.set("u1", "woocommerce", {"store_url": "https://sklep.pl", "consumer_key": "ck_x"})
+    with pytest.raises(ToolError, match="Consumer secret"):
+        source.credential_values(tool_ctx(store))
+    store.set("u1", "woocommerce", {"store_url": "https://sklep.pl", "consumer_key": "ck_x", "consumer_secret": "cs_x"})
+    assert source.credential_values(tool_ctx(store))["consumer_secret"] == "cs_x"
+
+
+def test_access_turns_a_missing_connection_into_a_tool_error():
+    source = MetaAdsSource()
+    with pytest.raises(ToolError, match="niedostępne"):
+        source.access(tool_ctx(None))
+    store = InMemoryCredentialStore()
+    with pytest.raises(ToolError, match="Połącz konto"):
+        source.access(tool_ctx(store))
+    store.set_access_token("u1", "meta_ads", AccessToken("EAAB-test", params={"appsecret_proof": "p"}, provider="meta"))
+    token = source.access(tool_ctx(store))
+    assert (token.token, dict(token.params)) == ("EAAB-test", {"appsecret_proof": "p"})
+    with pytest.raises(ToolError):
+        source.access(tool_ctx(store, user_id="u2"))  # tokens are per user

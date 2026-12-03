@@ -116,7 +116,12 @@ def create_app(
 
 
 class FrontendFiles(StaticFiles):
-    """The static GUI; development-only folders (frontend/tests) are never served."""
+    """The static GUI; development-only folders (frontend/tests) are never served.
+
+    Every file is revalidated on each load (Cache-Control: no-cache, answered with
+    304 while unchanged): the ES modules import each other by name, so a cached old
+    module next to a fresh one would break the whole GUI after an update.
+    """
 
     HIDDEN = {"tests"}
 
@@ -124,7 +129,9 @@ class FrontendFiles(StaticFiles):
         first = path.replace("\\", "/").lstrip("/").split("/", 1)[0]
         if first in self.HIDDEN:
             raise StarletteHTTPException(status_code=404)
-        return await super().get_response(path, scope)
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def _install_optional_modules(app: FastAPI, services: Services, modules: tuple[str, ...]) -> None:
@@ -142,4 +149,12 @@ def _install_optional_modules(app: FastAPI, services: Services, modules: tuple[s
 def app_factory() -> FastAPI:
     load_env_file(ROOT / ".env")
     logging.basicConfig(level=logging.INFO)
+    quiet_http_logs()
     return create_app()
+
+
+def quiet_http_logs() -> None:
+    """httpx logs every request URL at INFO: with connectors those URLs carry account ids and Meta's
+    appsecret_proof. Warnings and errors still get through."""
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)

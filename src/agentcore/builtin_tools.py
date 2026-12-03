@@ -56,6 +56,7 @@ def _r(v: float | None) -> float | None:
         "Okresy podawaj jako RRRR-MM, RRRR-MM-DD albo RRRR: wtedy liczy w prawdziwym czasie "
         "(luki w danych są uwzględnione), podaje nachylenie w skali roku i zmianę rok do roku. "
         "Zwraca też ostrzeżenia, np. gdy szereg jest za krótki, by ocenić sezonowość. "
+        "Punkty z partial: true (niepełne okresy, np. bieżący miesiąc z konektora) są pomijane w obliczeniach. "
         "Używaj zawsze, gdy masz liczby w czasie, zamiast liczyć w pamięci."
     ),
     input_schema={
@@ -71,6 +72,10 @@ def _r(v: float | None) -> float | None:
                     "properties": {
                         "period": {"type": "string"},
                         "value": {"type": "number"},
+                        "partial": {
+                            "type": "boolean",
+                            "description": "true: okres niepełny (pomijany w obliczeniach)",
+                        },
                     },
                     "required": ["period", "value"],
                     "additionalProperties": False,
@@ -84,7 +89,14 @@ def _r(v: float | None) -> float | None:
 )
 def calculate_trend(payload: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     series = payload.get("series") or []
+    if not isinstance(series, list) or not all(isinstance(p, dict) for p in series):
+        raise ToolError("Każdy punkt musi mieć pola period (tekst) i value (liczba).")
+    # Connectors mark periods only partly covered (a month that has just begun): they would read as a drop
+    skipped = [str(p.get("period")) for p in series if p.get("partial") is True]
+    series = [p for p in series if p.get("partial") is not True]
     if len(series) < 2:
+        if skipped:
+            raise ToolError("Po pominięciu niepełnych okresów (partial: true) zostało mniej niż 2 punkty.")
         raise ToolError("Potrzeba co najmniej 2 punktów w szeregu.")
     try:
         points = [(str(p["period"]), float(p["value"])) for p in series]
@@ -93,6 +105,8 @@ def calculate_trend(payload: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
     xs, unit = _ordinals([p for p, _ in points])
     warnings: list[str] = []
+    if skipped:
+        warnings.append(f"Pominięto niepełne okresy (partial): {', '.join(skipped)}.")
     if unit != "index":
         order = sorted(range(len(points)), key=lambda i: xs[i])
         points = [points[i] for i in order]
@@ -161,6 +175,8 @@ def calculate_trend(payload: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "direction": direction,
         "warnings": warnings,
     }
+    if skipped:
+        out["skipped_partial"] = skipped
     if n >= 3:
         out["moving_avg_last_3"] = _r(statistics.fmean(values[-3:]))
         out["volatility_cv_pct"] = _r(None if y_mean == 0 else statistics.pstdev(values) / abs(y_mean) * 100)

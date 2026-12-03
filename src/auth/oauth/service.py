@@ -63,7 +63,7 @@ from storage.db import Database
 from storage.orm import Connection, OAuthState, new_id, utcnow
 
 from ..audit import AuditLog
-from ..credentials import ACCOUNT_SOURCE_BY_ID, SOURCE_OAUTH, TOKEN_PURPOSE
+from ..credentials import TOKEN_PURPOSE, AccountCatalog
 from ..crypto import SecretBox, SecretError
 from ..users import AuthError
 from .providers import Identity, OAuthProvider, ProviderError, TokenSet, build_providers, pkce_challenge
@@ -169,6 +169,7 @@ class OAuthService:
         audit: AuditLog,
         *,
         providers: dict[str, OAuthProvider] | None = None,
+        catalog: AccountCatalog | None = None,
         http: httpx.Client | None = None,
         now: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -176,6 +177,8 @@ class OAuthService:
         self.secrets = secrets
         self.audit = audit
         self.providers = providers if providers is not None else build_providers(settings)
+        # Which account sources each provider serves and the scopes they need
+        self.catalog = catalog or AccountCatalog.from_registry()
         self.now = now
         self._http = http
         self._guard = threading.Lock()
@@ -206,7 +209,11 @@ class OAuthService:
     def providers_info(self) -> list[ProviderInfo]:
         return [
             ProviderInfo(
-                id=p.id, name=p.name, configured=p.configured, sources=p.source_ids, redirect_uri=p.redirect_uri
+                id=p.id,
+                name=p.name,
+                configured=p.configured,
+                sources=self.catalog.for_provider(p.id),
+                redirect_uri=p.redirect_uri,
             )
             for p in self.providers.values()
         ]
@@ -227,14 +234,15 @@ class OAuthService:
         wanted = list(dict.fromkeys(source_ids))
         if not wanted:
             raise OAuthError("Wybierz co najmniej jedno źródło do połączenia.")
-        foreign = [s for s in wanted if s not in provider.source_ids]
+        served = self.catalog.for_provider(provider.id)
+        foreign = [s for s in wanted if s not in served]
         if foreign:
-            known = [ACCOUNT_SOURCE_BY_ID[s].name for s in foreign if s in ACCOUNT_SOURCE_BY_ID]
+            known = [cls.name for cls in (self.catalog.get(s) for s in foreign) if cls is not None]
             if len(known) < len(foreign):
                 raise OAuthError("Nieznane źródło danych.")
             raise OAuthError(f"Przez {provider.name} nie połączysz: {', '.join(known)}.")
 
-        scopes = provider.scopes_for(wanted)
+        scopes = self.catalog.scopes_for(provider.base_scopes, wanted)
         state = pysecrets.token_urlsafe(STATE_BYTES)
         verifier = pysecrets.token_urlsafe(VERIFIER_BYTES)
         now = self.now()
@@ -320,10 +328,11 @@ class OAuthService:
             return self._fail(provider, "exchange_failed", user_id, ip, user_agent)
 
         # Users can untick permissions on the consent screen: keep only what serves a requested source
+        bindings = {source_id: self.catalog.binding(source_id) for source_id in flow.source_ids}
         served = [
             source_id
-            for source_id in flow.source_ids
-            if source_id in SOURCE_OAUTH and set(SOURCE_OAUTH[source_id].scopes) <= set(granted)
+            for source_id, binding in bindings.items()
+            if binding is not None and binding.provider == provider.id and set(binding.scopes) <= set(granted)
         ]
         if not served:
             return self._fail(provider, "denied", user_id, ip, user_agent)
@@ -517,6 +526,11 @@ class OAuthService:
             provider_id,
             connection_id,
         )
+
+    def api_params(self, provider_id: str, access_token: str) -> dict[str, str]:
+        """Query parameters the provider's data APIs want next to this token (Meta: appsecret_proof)."""
+        provider = self.providers.get(provider_id)
+        return provider.api_params(access_token) if provider is not None else {}
 
     def _decrypts_again(self, connection_id: str) -> None:
         with self._guard:

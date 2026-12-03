@@ -4,79 +4,106 @@ DbCredentialStore is the agentcore CredentialStore of the web app. For one user
 and one account source, get() returns the values the user typed (one
 AccountCredential row, encrypted with purpose "account_credentials" and owner
 "<user_id>:<source_id>") merged with values taken from the user's OAuth
-connections.
+connections, and access_token() a fresh access token of the connection serving
+the source (through OAuthService, which refreshes it).
 
-SOURCE_OAUTH is the single table saying which provider and scopes serve an
-account source and which credential keys the connection fills. The OAuth
-providers (scopes to request, sources per provider), this store and the
-/api/accounts endpoints all read it. Keys listed there are never typed by the
-user and never stored in AccountCredential: they come from a live connection.
+AccountCatalog says which account sources exist and how OAuth serves them. The
+sources declare it themselves (AccountSource.oauth: provider, scopes, the
+credential keys a connection fills) and the agent registry collects them from
+every agent, so an account source an industry agent adds is connectable like
+the mother's. The OAuth service (scopes to request, sources per provider), this
+store and the /api/accounts endpoints all read the same catalog. Keys an OAuth
+binding fills are never typed by the user and never stored in
+AccountCredential: they come from a live connection.
 
-Everything get() returns is secret material for connectors only: never log it,
-return it from the API or show it to the model.
+Everything get() and access_token() return is secret material for connectors
+only: never log it, return it from the API or show it to the model.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from types import MappingProxyType
+from typing import Protocol
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from agentcore.sources.accounts import ACCOUNT_SOURCES, AccountSource
-from agentcore.sources.credentials import CredentialStore
+from agentcore.sources.accounts import AccountSource, OAuthBinding
+from agentcore.sources.credentials import AccessToken, CredentialError, CredentialStore
 from storage.db import Database
 from storage.orm import AccountCredential, Connection, new_id, utcnow
 
 from .crypto import SecretBox, SecretError
+from .users import AuthError
 
 log = logging.getLogger(__name__)
 
 CREDENTIALS_PURPOSE = "account_credentials"
 TOKEN_PURPOSE = "oauth_token"  # OAuth token bundles of connections (owner = user id)
 
-GOOGLE_ANALYTICS_READONLY = "https://www.googleapis.com/auth/analytics.readonly"
-GOOGLE_ADWORDS = "https://www.googleapis.com/auth/adwords"
-META_ADS_READ = "ads_read"
+class AccountCatalog:
+    """The account sources users can connect, by id, with their OAuth bindings.
+
+    Built from a callable so it follows the agent registry (see from_registry):
+    an agent registered later is seen at the next call.
+    """
+
+    def __init__(self, sources: Callable[[], Iterable[type[AccountSource]]] | Iterable[type[AccountSource]]) -> None:
+        if callable(sources):
+            self._load = sources
+        else:
+            fixed = tuple(sources)
+            self._load = lambda: fixed
+
+    @classmethod
+    def from_registry(cls, registry: object | None = None) -> "AccountCatalog":
+        """The account sources of the mother and of every agent in the registry (default: the global one)."""
+        if registry is None:
+            from agentcore import registry as default_registry
+
+            registry = default_registry
+        return cls(registry.account_sources)  # type: ignore[attr-defined]
+
+    def all(self) -> list[type[AccountSource]]:
+        return list(self._load())
+
+    def get(self, source_id: str) -> type[AccountSource] | None:
+        return next((cls for cls in self._load() if cls.id == source_id), None)
+
+    def binding(self, source_id: str) -> OAuthBinding | None:
+        cls = self.get(source_id)
+        return cls.oauth if cls is not None else None
+
+    def oauth_fields(self, source_id: str) -> list[str]:
+        """Credential keys of this source that only an OAuth connection fills."""
+        binding = self.binding(source_id)
+        return list(binding.fields) if binding else []
+
+    def for_provider(self, provider_id: str) -> list[str]:
+        """Ids of the sources a connection to this provider serves, in catalog order."""
+        return [cls.id for cls in self._load() if cls.oauth is not None and cls.oauth.provider == provider_id]
+
+    def scopes_for(self, base_scopes: Iterable[str], source_ids: Iterable[str]) -> list[str]:
+        """The provider's base scopes plus what each source needs, without repeats."""
+        scopes = list(dict.fromkeys(base_scopes))
+        for source_id in source_ids:
+            binding = self.binding(source_id)
+            for scope in binding.scopes if binding else ():
+                if scope not in scopes:
+                    scopes.append(scope)
+        return scopes
 
 
-@dataclass(frozen=True)
-class OAuthBinding:
-    """How an OAuth connection serves one account source."""
+class TokenSource(Protocol):
+    """What DbCredentialStore needs from the OAuth service (auth.oauth.OAuthService)."""
 
-    provider: str | None  # "google" | "meta"; None = filled by a flow the platform does not offer yet
-    scopes: tuple[str, ...]  # what the connection must have been granted for this source
-    fields: Mapping[str, str]  # credential key -> token in the connection's bundle that fills it
+    def access_token(self, user_id: str, connection_id: str) -> str: ...
 
-
-def _fills(**fields: str) -> Mapping[str, str]:
-    return MappingProxyType(dict(fields))
-
-
-# The one mapping between account sources (agentcore.sources.accounts) and OAuth connections
-SOURCE_OAUTH: dict[str, OAuthBinding] = {
-    # Data API calls need an access token; the refresh token lets the connector mint them
-    "ga4": OAuthBinding("google", (GOOGLE_ANALYTICS_READONLY,), _fills(oauth_refresh_token="refresh_token")),
-    "google_ads": OAuthBinding("google", (GOOGLE_ADWORDS,), _fills(oauth_refresh_token="refresh_token")),
-    # Meta has no refresh tokens: the connection holds a long-lived (~60 days) user token
-    "meta_ads": OAuthBinding("meta", (META_ADS_READ,), _fills(access_token="access_token")),
-    # Filled by installing the platform's Shopify app (not built yet); the typed
-    # access_token of a legacy custom app is the alternative until then
-    "shopify": OAuthBinding(None, (), _fills(oauth_refresh_token="refresh_token")),
-}
-
-ACCOUNT_SOURCE_BY_ID: dict[str, type[AccountSource]] = {cls.id: cls for cls in ACCOUNT_SOURCES}
-
-
-def oauth_fields(source_id: str) -> list[str]:
-    """Credential keys of this source that only an OAuth connection fills."""
-    binding = SOURCE_OAUTH.get(source_id)
-    return list(binding.fields) if binding else []
+    def api_params(self, provider_id: str, access_token: str) -> dict[str, str]: ...
 
 
 def credential_owner(user_id: str, source_id: str) -> str:
@@ -94,9 +121,19 @@ class AccountState:
 
 
 class DbCredentialStore(CredentialStore):
-    def __init__(self, db: Database, secrets: SecretBox, *, now: Callable[[], datetime] = utcnow) -> None:
+    def __init__(
+        self,
+        db: Database,
+        secrets: SecretBox,
+        *,
+        catalog: AccountCatalog | None = None,
+        tokens: TokenSource | None = None,
+        now: Callable[[], datetime] = utcnow,
+    ) -> None:
         self.db = db
         self.secrets = secrets
+        self.catalog = catalog or AccountCatalog.from_registry()
+        self.tokens = tokens  # the OAuth service; None: access_token() always refuses
         self.now = now
 
     # -- CredentialStore -------------------------------------------------------
@@ -110,9 +147,34 @@ class DbCredentialStore(CredentialStore):
             values.update(self._from_connection(s, user_id, source_id)[0])
         return values or None
 
+    def access_token(self, user_id: str | None, source_id: str) -> AccessToken:
+        """A fresh access token of the user's connection serving this source (refreshed when due).
+
+        Raises CredentialError with a Polish message: no such connection, the
+        user must reconnect, or the provider/encryption is unavailable right now.
+        """
+        binding = self.catalog.binding(source_id)
+        if binding is None or binding.provider is None:
+            raise CredentialError("To źródło nie łączy się przez logowanie do konta.")
+        if not user_id:
+            raise CredentialError("Brak zalogowanego użytkownika, więc nie ma połączonych kont.")
+        if self.tokens is None:
+            raise CredentialError("Na tym serwerze nie można łączyć kont przez logowanie (OAuth).")
+        connection_id = self.connection_for(user_id, source_id)
+        if connection_id is None:
+            raise CredentialError(
+                "Brak aktywnego połączenia konta z uprawnieniem do tych danych. Połącz konto w zakładce Źródła."
+            )
+        try:
+            token = self.tokens.access_token(user_id, connection_id)
+            params = self.tokens.api_params(binding.provider, token)
+        except AuthError as e:  # OAuthError: Polish, safe to show; 503 = try again later
+            raise CredentialError(e.message, temporary=e.status >= 500) from None
+        return AccessToken(token=token, params=params, provider=binding.provider)
+
     def set(self, user_id: str, source_id: str, values: dict[str, str]) -> None:
         """Replace the typed values; blank values and keys filled by OAuth are dropped."""
-        skip = set(oauth_fields(source_id))
+        skip = set(self.catalog.oauth_fields(source_id))
         clean = {
             k: v for k, v in values.items() if isinstance(k, str) and isinstance(v, str) and v and k not in skip
         }
@@ -191,12 +253,12 @@ class DbCredentialStore(CredentialStore):
             return {}
         if not isinstance(data, dict):
             return {}
-        skip = set(oauth_fields(source_id))
+        skip = set(self.catalog.oauth_fields(source_id))
         return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v and k not in skip}
 
     def _from_connection(self, s: Session, user_id: str, source_id: str) -> tuple[dict[str, str], str | None]:
         """Values for the OAuth keys from the newest usable connection, and its id."""
-        binding = SOURCE_OAUTH.get(source_id)
+        binding = self.catalog.binding(source_id)
         if binding is None or binding.provider is None:
             return {}, None
         now = self.now()

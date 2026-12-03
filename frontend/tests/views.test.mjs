@@ -1,5 +1,6 @@
 // Pure parts of the views: escaping and safe links, the report renderer, the
-// sign-in error mapping and the user-source form logic. No DOM needed.
+// sign-in error mapping, the user-source form logic and the sources page's
+// origins and account groups. No DOM needed.
 // Run from the project root:  node --test "frontend/tests/*.test.mjs"
 
 import assert from "node:assert/strict";
@@ -7,7 +8,18 @@ import { test } from "node:test";
 
 import { errorField } from "../views/auth.js";
 import { renderPendingHtml, renderRunHtml } from "../views/report.js";
-import { userSourcePayload, userSourceProblem } from "../views/sources.js";
+import {
+  accountGroupsHtml,
+  accountTools,
+  accountUsageText,
+  groupAccounts,
+  originSummary,
+  originTagHtml,
+  toolListHtml,
+  usedByText,
+  userSourcePayload,
+  userSourceProblem,
+} from "../views/sources.js";
 import * as util from "../views/util.js";
 
 const EVIL = `<img src=x onerror=alert(1)>"'&`;
@@ -59,6 +71,19 @@ test("label() ignores Object.prototype keys and Polish labels agree in gender", 
   assert.deepEqual(Object.values(util.DIRECTION), ["rosnący", "stabilny", "malejący", "wschodzący"]);
   assert.deepEqual(Object.values(util.CONNECTION_STATUS), ["aktywne", "wygasłe", "cofnięte", "błąd"]);
   assert.equal(util.PROVIDER_NAME.meta, "Meta (Facebook)", "same name as the server's provider list");
+});
+
+test("Polish plural forms and lists", () => {
+  const forms = (n) => util.plural(n, "źródło", "źródła", "źródeł");
+  assert.deepEqual(
+    [0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 24, 25, 101, 112, 122].map(forms),
+    ["źródeł", "źródło", "źródła", "źródła", "źródeł", "źródeł", "źródeł", "źródeł", "źródeł", "źródła", "źródła", "źródeł", "źródeł", "źródeł", "źródła"],
+  );
+  assert.equal(util.joinList([]), "");
+  assert.equal(util.joinList(null), "");
+  assert.equal(util.joinList(["A"]), "A");
+  assert.equal(util.joinList(["A", "B"]), "A i B");
+  assert.equal(util.joinList(["A", "B", "C"]), "A, B i C");
 });
 
 // ---------------------------------------------------------------- report
@@ -295,4 +320,156 @@ test("own data is sent only when ticked on a CSV or JSON API source", () => {
   assert.deepEqual(userSourcePayload(csv({ ownData: false }), mine), { own_data: false });
   // Turned into a website the mark goes away, as on the server
   assert.deepEqual(userSourcePayload(csv({ type: "website", ownData: true }), mine), { type: "website", own_data: false });
+});
+
+// ---------------------------------------------------------------- sources page: origins and account groups
+// Shaped like GET /api/agents/{id}/sources and GET /api/accounts
+
+const src = (id, origin, originLabel) => ({ id, name: id, kind: "web", status: "ready", origin, origin_label: originLabel });
+const MOTHER = ["web", "wikipedia", "eurostat", "gus_bdl", "ga4", "google_ads", "search_console", "meta_ads"].map((id) =>
+  src(id, "base", "Agent matka"),
+);
+const SHOPS = ["shopify", "woocommerce", "prestashop"].map((id) => src(id, "industry", "E-commerce"));
+const ownSources = (n) => Array.from({ length: n }, (_, i) => src(`user_${i}`, "user", "Twoje źródło"));
+
+test("the agent's summary counts the mother's, each industry level's and the user's sources", () => {
+  assert.equal(
+    originSummary([...MOTHER, ...SHOPS]),
+    "8 źródeł od agenta matki · 3 źródła branżowe (E-commerce) · brak Twoich źródeł",
+  );
+  // An agent with two industry levels (e.g. car parts shop: Motoryzacja + E-commerce), in the server's order
+  assert.equal(
+    originSummary([...MOTHER.slice(1), src("otomoto", "industry", "Motoryzacja"), ...SHOPS, ...ownSources(1)]),
+    "7 źródeł od agenta matki · 1 źródło branżowe (Motoryzacja) · 3 źródła branżowe (E-commerce) · 1 Twoje źródło",
+  );
+  assert.equal(originSummary([...MOTHER.slice(0, 2), ...ownSources(3)]), "2 źródła od agenta matki · 3 Twoje źródła");
+  assert.equal(originSummary([MOTHER[0], ...ownSources(5)]), "1 źródło od agenta matki · 5 Twoich źródeł");
+  assert.equal(originSummary([...MOTHER, ...ownSources(22)]), "8 źródeł od agenta matki · 22 Twoje źródła");
+  assert.equal(originSummary([...MOTHER, ...ownSources(12)]), "8 źródeł od agenta matki · 12 Twoich źródeł");
+  const fiveShops = [...SHOPS, ...SHOPS.slice(0, 2)];
+  assert.equal(originSummary(fiveShops), "5 źródeł branżowych (E-commerce) · brak Twoich źródeł");
+  assert.equal(originSummary([src("x", "industry", ""), src("y", "industry")]), "2 źródła branżowe · brak Twoich źródeł");
+  // An older server without origins: no line at all; unknown origins are not counted
+  assert.equal(originSummary(MOTHER.map(({ origin, origin_label, ...rest }) => rest)), "");
+  assert.equal(originSummary([src("x", "partner", "Partner")]), "");
+  assert.equal(originSummary(null), "");
+  // Plain text (set with textContent): a hostile label stays as typed
+  assert.equal(originSummary([src("x", "industry", EVIL)]), `1 źródło branżowe (${EVIL}) · brak Twoich źródeł`);
+});
+
+test("origin tags name the mother, the industry level or the user, escaped", () => {
+  assert.equal(
+    originTagHtml("base", "Agent matka"),
+    '<span class="tag origin-tag origin-base"><span class="visually-hidden">Pochodzenie: </span>Agent matka<span class="visually-hidden">,</span></span>',
+  );
+  assert.match(originTagHtml("industry", "E-commerce"), /class="tag origin-tag origin-industry">.*E-commerce</);
+  assert.match(originTagHtml("user", "Twoje źródło"), /origin-user.*Twoje źródło/);
+  // Built-in labels when the server sent none
+  assert.match(originTagHtml("user", null), /<\/span>Twoje źródło</);
+  assert.match(originTagHtml("industry", "  "), /<\/span>Branżowe</);
+  assert.equal(originTagHtml(undefined, "Agent matka"), "", "an older server: no tag");
+  const hostile = originTagHtml(`x" onmouseover="y`, EVIL);
+  assertInert(hostile);
+  assert.ok(hostile.includes("origin-x__onmouseover__y") && hostile.includes("&lt;img"));
+  assert.equal(originTagHtml("constructor"), originTagHtml("constructor", "constructor"), "own keys only");
+});
+
+const account = (id, origin, over = {}) => ({
+  id,
+  name: id,
+  origin,
+  origin_label: origin === "industry" ? "E-commerce" : "Agent matka",
+  used_by: ["Strateg e-commerce: moda"],
+  ...over,
+});
+
+test("platform accounts: the mother's for every agent first, then the industry ones; empty groups left out", () => {
+  const accounts = ["ga4", "shopify", "google_ads", "otomoto", "meta_ads"].map((id) =>
+    account(id, ["shopify", "otomoto"].includes(id) ? "industry" : "base"),
+  );
+  assert.deepEqual(
+    groupAccounts(accounts).map((g) => [g.origin, g.title, g.items.map((a) => a.id)]),
+    [
+      ["base", "Wspólne dla wszystkich agentów", ["ga4", "google_ads", "meta_ads"]],
+      ["industry", "Branżowe", ["shopify", "otomoto"]],
+    ],
+  );
+  assert.deepEqual(groupAccounts([account("ga4", "base")]).map((g) => g.title), ["Wspólne dla wszystkich agentów"]);
+  assert.deepEqual(groupAccounts([account("shopify", "industry")]).map((g) => g.title), ["Branżowe"]);
+  assert.deepEqual(groupAccounts([]), []);
+  assert.deepEqual(groupAccounts(undefined), []);
+  // One account the server could not place counts as the mother's, like the server's own default
+  assert.deepEqual(
+    groupAccounts([account("ga4", "base"), { id: "x" }]).map((g) => [g.origin, g.items.map((a) => a.id)]),
+    [["base", ["ga4", "x"]]],
+  );
+  // An older server sends no origins at all: one untitled list, never the shops "for every agent"
+  assert.deepEqual(
+    groupAccounts([{ id: "ga4" }, { id: "shopify" }]).map((g) => [g.title, g.items.map((a) => a.id)]),
+    [["", ["ga4", "shopify"]]],
+  );
+});
+
+test("account groups render as labelled sections around the cards", () => {
+  const card = (a, level) => `<article data-account-card="${util.esc(a.id)}" data-level="${level}">${util.esc(a.name)}</article>`;
+  const html = accountGroupsHtml([account("shopify", "industry", { name: EVIL }), account("ga4", "base")], card);
+  assertInert(html);
+  const at = (s) => html.indexOf(s);
+  assert.ok(at("Wspólne dla wszystkich agentów") < at('"ga4"') && at('"ga4"') < at("Branżowe") && at("Branżowe") < at('"shopify"'));
+  assert.match(html, /<section class="account-group" aria-labelledby="acc-group-base-h">\s*<h3 id="acc-group-base-h" class="subheading">/);
+  assert.match(html, /<h3 id="acc-group-industry-h" class="subheading">Branżowe<\/h3>/);
+  assert.equal((html.match(/data-level="4"/g) || []).length, 2, "cards under a group's <h3> get an <h4>");
+  // Without origins: the cards alone, their headings one level up
+  assert.equal(
+    accountGroupsHtml([{ id: "ga4", name: "GA4" }], card),
+    '<div class="account-list"><article data-account-card="ga4" data-level="3">GA4</article></div>',
+  );
+  assert.equal(accountGroupsHtml([], card), "");
+});
+
+test("an implemented account lists the agent's tools, a skeleton its planned ones", () => {
+  const otomoto = { implemented: true, tools: ["otomoto_listings: Ogłoszenia dealera."], planned_tools: [] };
+  assert.deepEqual(accountTools(otomoto), {
+    heading: "Narzędzia agenta",
+    items: ["otomoto_listings: Ogłoszenia dealera."],
+    summary: "Opis i narzędzia agenta",
+  });
+  // Implemented with its planned list left in place: only what works is shown
+  const ga4 = { implemented: true, tools: ["ga4_metric_series: Szereg metryki."], planned_tools: ["ga4_breakdown: plan"] };
+  assert.deepEqual(accountTools(ga4).items, ["ga4_metric_series: Szereg metryki."]);
+  const shopify = { implemented: false, tools: [], planned_tools: ["shopify_sales_series: zamówienia w czasie"] };
+  assert.deepEqual(accountTools(shopify), {
+    heading: "Planowane narzędzia",
+    items: ["shopify_sales_series: zamówienia w czasie"],
+    summary: "Opis i planowane narzędzia",
+  });
+  assert.deepEqual(accountTools({ implemented: true, tools: [], planned_tools: ["x_y: plan"] }), { heading: "", items: [], summary: "Opis" });
+  assert.equal(accountTools({}).summary, "Opis");
+});
+
+test("tool lines show the tool's name as code, escaped", () => {
+  assert.equal(
+    toolListHtml(["ga4_breakdown: metryka w podziale <top N>"]),
+    '<ul class="bullets tool-list"><li><code>ga4_breakdown</code> – metryka w podziale &lt;top N&gt;</li></ul>',
+  );
+  const html = toolListHtml([EVIL, `meta_ads_breakdown: ${EVIL}`, `Not-A-Tool: ${EVIL}`]);
+  assertInert(html);
+  assert.ok(html.includes("<code>meta_ads_breakdown</code>") && !html.includes("<code>Not-A-Tool"));
+});
+
+test("industry accounts name the agents that use them", () => {
+  assert.equal(usedByText(["Strateg e-commerce: moda"]), "Używa: „Strateg e-commerce: moda”");
+  assert.equal(usedByText(["Strateg e-commerce: moda", "Strateg motoryzacji"]), "Używają: „Strateg e-commerce: moda” i „Strateg motoryzacji”");
+  assert.equal(usedByText(["A", "B", "C"]), "Używają: „A”, „B” i „C”");
+  for (const nobody of [[], undefined, ["", "  ", null, 5]]) assert.equal(usedByText(nobody), "");
+});
+
+test("a mother's account names its agents only when some agent left it out", () => {
+  const everyone = { origin: "base", used_by: ["A", "B"], used_by_all: true };
+  assert.equal(accountUsageText(everyone), ""); // the group already says: every agent
+  assert.equal(accountUsageText({ ...everyone, used_by: ["A"], used_by_all: false }), "Używa: „A”");
+  assert.equal(accountUsageText({ ...everyone, used_by: [], used_by_all: false }), "Nie korzysta z niego żaden agent.");
+  assert.equal(accountUsageText({ origin: "base", used_by: ["A"] }), ""); // an older server: no claim either way
+  assert.equal(accountUsageText({ origin: "industry", used_by: ["A", "B"], used_by_all: false }), "Używają: „A” i „B”");
+  assert.equal(accountUsageText(undefined), "");
 });

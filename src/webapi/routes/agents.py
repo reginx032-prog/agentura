@@ -85,13 +85,15 @@ def list_agents(user: PublicUser = Depends(current_user), services: Services = D
 def agent_sources(
     agent_id: str, user: PublicUser = Depends(current_user), services: Services = Depends(get_services)
 ) -> list[dict[str, Any]]:
-    """Every source this agent would use for this user, with its status.
+    """Every source this agent would use for this user, with its status and origin.
 
-    Serialized per source so account sources keep their extra fields
-    (credential_fields, missing_credentials, ...); stored values never appear.
+    origin: "base" (inherited from the mother), "industry" (added by the agent's
+    industry class) or "user" (the user's own source). Serialized per source so
+    account sources keep their extra fields (credential_fields,
+    missing_credentials, ...); stored values never appear.
     """
     agent = services.agent_for(_agent_cls(services, agent_id))
-    infos: list[SourceInfo] = [source.info(user.id, services.credentials) for source, _ in agent.resolve_sources(user.id)]
+    infos: list[SourceInfo] = agent.source_infos(user.id)
     return [info.model_dump(mode="json") for info in infos]
 
 

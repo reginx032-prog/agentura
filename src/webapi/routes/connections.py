@@ -1,5 +1,9 @@
 """Connected accounts: OAuth connections (Google, Meta) and credentials of account sources.
 
+The account sources are those of the mother (Google, Meta) and of every
+registered industry agent (e.g. the shops of e-commerce agents), read from one
+AccountCatalog that the OAuth service and the credential store share.
+
 Responses carry connection metadata, statuses and credential key names only:
 tokens, authorization codes, states, PKCE verifiers and stored values never
 leave the server. Installed by auth.oauth.install().
@@ -35,9 +39,9 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from agentcore.sources.accounts import ACCOUNT_SOURCES, AccountSource, CredentialField
+from agentcore.sources.accounts import AccountSource, CredentialField
 from auth import PublicUser
-from auth.credentials import ACCOUNT_SOURCE_BY_ID, SOURCE_OAUTH, DbCredentialStore, oauth_fields
+from auth.credentials import DbCredentialStore
 from auth.oauth.service import ERROR_REDIRECT, OAuthService
 from user_sources.safe_http import BlockedUrl, check_url, origin_of
 
@@ -128,8 +132,13 @@ class AccountView(BaseModel):
     oauth_fields: list[str]
     connected: bool
     planned_tools: list[str]
+    tools: list[str]  # the agent's tools for this account ("<name>: what it returns") once implemented
     docs_url: str
     implemented: bool
+    origin: str  # "base": every agent has it (the mother's); "industry": added by an industry agent
+    origin_label: str  # "Agent matka", "E-commerce", ...
+    used_by: list[str]  # names of the agents that use it
+    used_by_all: bool  # every registered agent uses it (false when a profile narrowed the mother's sources)
 
 
 class CredentialsUpdate(BaseModel):
@@ -148,8 +157,8 @@ def _store(services: Services) -> DbCredentialStore:
     return services.credentials
 
 
-def _account_source(source_id: str) -> type[AccountSource]:
-    cls = ACCOUNT_SOURCE_BY_ID.get(source_id)
+def _account_source(services: Services, source_id: str) -> type[AccountSource]:
+    cls = _store(services).catalog.get(source_id)
     if cls is None:
         raise HTTPException(404, "Nie ma takiego konta do połączenia.")
     return cls
@@ -159,7 +168,9 @@ def _account_view(services: Services, user_id: str, cls: type[AccountSource]) ->
     store = _store(services)
     info = cls().info(user_id, store)  # status and missing keys with OAuth-filled values merged in
     state = store.account_state(user_id, cls.id)
-    binding = SOURCE_OAUTH.get(cls.id)
+    binding = cls.oauth
+    origin, origin_label = services.agents.source_origin(cls.id) or ("base", "Agent matka")
+    users = services.agents.agents_using(cls.id)
     return AccountView(
         id=info.id,
         name=info.name,
@@ -174,8 +185,13 @@ def _account_view(services: Services, user_id: str, cls: type[AccountSource]) ->
         oauth_fields=list(binding.fields) if binding else [],
         connected=state.connected,
         planned_tools=info.planned_tools,
+        tools=info.tools,
         docs_url=info.docs_url,
         implemented=info.implemented,
+        origin=origin,
+        origin_label=origin_label,
+        used_by=[agent.profile.name for agent in users],
+        used_by_all=bool(users) and len(users) == len(services.agents.agents()),
     )
 
 
@@ -251,7 +267,7 @@ def delete_connection(
 
 @router.get("/accounts", response_model=list[AccountView])
 def list_accounts(user: PublicUser = Depends(current_user), services: Services = Depends(get_services)):
-    return [_account_view(services, user.id, cls) for cls in ACCOUNT_SOURCES]
+    return [_account_view(services, user.id, cls) for cls in _store(services).catalog.all()]
 
 
 @router.put("/accounts/{source_id}/credentials", response_model=AccountView)
@@ -272,17 +288,17 @@ def put_credentials(
     KEYS_NEED_ADDRESS), so the keys go where their owner says, never to an
     address someone else left behind.
     """
-    cls = _account_source(source_id)
+    cls = _account_source(services, source_id)
     store = _store(services)
     declared = {f.key: f for f in cls.credential_fields}
-    filled_by_oauth = set(oauth_fields(source_id))
+    filled_by_oauth = set(store.catalog.oauth_fields(source_id))
     for key, value in body.values.items():
         field = declared.get(key)
         if field is None:
             what = f"pola „{key}”" if _PRINTABLE_KEY.match(key) else "takiego pola"
             raise HTTPException(400, f"Źródło {cls.name} nie ma {what}.")
         if key in filled_by_oauth:
-            raise HTTPException(400, _oauth_field_message(services, source_id, field))
+            raise HTTPException(400, _oauth_field_message(services, cls, field))
         limit = MAX_VALUE_CHARS_BY_KEY.get(key, MAX_VALUE_CHARS)
         if len(value) > limit:
             raise HTTPException(400, f"Wartość pola „{field.label}” jest za długa (maks. {limit} znaków).")
@@ -350,7 +366,7 @@ def delete_credentials(
     services: Services = Depends(get_services),
 ):
     """Forget the typed values of this source (OAuth connections stay: remove them separately)."""
-    _account_source(source_id)
+    _account_source(services, source_id)
     if _store(services).remove(auth.user.id, source_id):
         services.audit.record(
             "account_credentials_deleted",
@@ -371,9 +387,11 @@ def _is_text(value: str) -> bool:
     return True
 
 
-def _oauth_field_message(services: Services, source_id: str, field: CredentialField) -> str:
-    binding = SOURCE_OAUTH[source_id]
-    provider = services.oauth.providers.get(binding.provider) if binding.provider and services.oauth else None
+def _oauth_field_message(services: Services, cls: type[AccountSource], field: CredentialField) -> str:
+    binding = cls.oauth
+    provider = (
+        services.oauth.providers.get(binding.provider) if binding and binding.provider and services.oauth else None
+    )
     head = f"Pola „{field.label}” nie wpisuje się ręcznie"
     if provider is not None:
         return f"{head}: uzupełnia się samo po połączeniu konta {provider.name}."
@@ -391,7 +409,9 @@ def _oauth_field_message(services: Services, source_id: str, field: CredentialFi
 # never validated. Keys an OAuth connection fills (SOURCE_OAUTH) are not
 # guarded here at all: send them only to the host of the account or shop they
 # were issued for (e.g. a future Shopify install binds its token to the
-# installed shop), never to a typed address.
+# installed shop), never to a typed address. An industry agent's account source
+# with a typed address field must add its check to DESTINATION_CHECKS (a test
+# enforces it for every registered agent).
 
 
 class InvalidDestination(ValueError):

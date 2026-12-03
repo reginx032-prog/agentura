@@ -1,8 +1,8 @@
 """OAuth providers: Google (Authorization Code + PKCE S256) and Meta (Facebook Login).
 
-A provider knows its endpoints, which scopes the account sources need (from
-auth.credentials.SOURCE_OAUTH) and how to exchange, refresh, inspect and revoke
-tokens. Every network call goes through the httpx.Client the caller passes in
+A provider knows its endpoints and how to exchange, refresh, inspect and
+revoke tokens; which scopes and sources a connection covers comes from the
+account sources themselves (auth.credentials.AccountCatalog). Every network call goes through the httpx.Client the caller passes in
 (OAuthService owns it, tests inject httpx.MockTransport), with timeouts and no
 redirects followed (a 307/308 would replay a POST body holding the client
 secret to another host). _call() turns redirects off on every request, so this
@@ -35,15 +35,12 @@ import hmac
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote, urlencode
 
 import httpx
-
-from ..credentials import SOURCE_OAUTH
 
 if TYPE_CHECKING:
     from webapi.config import Settings
@@ -183,18 +180,9 @@ class OAuthProvider(ABC):
     def configured(self) -> bool:
         return bool(self.client_id and self.client_secret)
 
-    @property
-    def source_ids(self) -> list[str]:
-        """Account sources this provider's connection serves."""
-        return [source_id for source_id, b in SOURCE_OAUTH.items() if b.provider == self.id]
-
-    def scopes_for(self, source_ids: Iterable[str]) -> list[str]:
-        scopes = list(self.base_scopes)
-        for source_id in source_ids:
-            for scope in SOURCE_OAUTH[source_id].scopes:
-                if scope not in scopes:
-                    scopes.append(scope)
-        return scopes
+    def api_params(self, access_token: str) -> dict[str, str]:
+        """Query parameters the provider's data APIs want next to this token (none by default)."""
+        return {}
 
     @abstractmethod
     def authorization_url(self, *, state: str, scopes: list[str], code_challenge: str) -> str: ...
@@ -331,6 +319,10 @@ class MetaProvider(OAuthProvider):
             return {}
         proof = hmac.new(self.client_secret.encode(), access_token.encode(), hashlib.sha256).hexdigest()
         return {"appsecret_proof": proof}
+
+    def api_params(self, access_token: str) -> dict[str, str]:
+        # Marketing API calls with a token of this app carry its appsecret_proof too
+        return self._proof(access_token)
 
     def authorization_url(self, *, state: str, scopes: list[str], code_challenge: str) -> str:
         return _url(

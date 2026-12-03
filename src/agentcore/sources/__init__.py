@@ -1,10 +1,14 @@
-"""Data sources inherited by every agent (see base.py for the contract)."""
+"""Data sources inherited by every agent (see base.py for the contract, catalog.py for the list)."""
 
-from .base import DataSource, SourceInfo, SourceKind, SourceStatus, source_result
-from .credentials import CredentialStore, InMemoryCredentialStore
+from .api import ApiClient
+from .base import DataSource, SourceInfo, SourceKind, SourceStatus, shared_instance, source_result
+from .credentials import AccessToken, CredentialError, CredentialStore, InMemoryCredentialStore
 from .http import HttpJson
 
 __all__ = [
+    "AccessToken",
+    "ApiClient",
+    "CredentialError",
     "CredentialStore",
     "DataSource",
     "HttpJson",
@@ -12,5 +16,6 @@ __all__ = [
     "SourceInfo",
     "SourceKind",
     "SourceStatus",
+    "shared_instance",
     "source_result",
 ]

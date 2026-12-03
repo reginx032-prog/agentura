@@ -10,6 +10,7 @@ import {
   CONNECT_LABEL,
   PROVIDER_NAME,
   SOURCE_KIND,
+  SOURCE_ORIGIN,
   SOURCE_STATUS,
   USER_SOURCE_TYPE,
   announce,
@@ -21,7 +22,9 @@ import {
   focusTarget,
   fmtDateTime,
   isHttpUrl,
+  joinList,
   label,
+  plural,
   safeRedirectUrl,
   setFormBusy,
   setStatus,
@@ -52,8 +55,9 @@ const SKELETON = `
   <header class="view-header">
     <p class="eyebrow">Źródła</p>
     <h1 id="src-title" tabindex="-1">Źródła danych</h1>
-    <p class="muted">Każdy agent dziedziczy wbudowane źródła agenta matki. Tutaj połączysz własne konta,
-      podasz dane dostępowe do platform i dodasz własne źródła.</p>
+    <p class="muted">Każdy agent dziedziczy źródła agenta matki, m.in. internet, statystyki publiczne oraz konta
+      Google i Meta. Agenci branżowi dodają do nich źródła swojej branży, np. sklepy internetowe w e-commerce.
+      Tutaj połączysz konta, podasz dane dostępowe do platform i dodasz własne źródła.</p>
   </header>
   <div id="src-banner" class="banner-area" role="status" aria-live="polite"></div>
 
@@ -65,7 +69,10 @@ const SKELETON = `
         <select id="src-agent"></select>
       </div>
     </div>
-    <p id="src-agent-summary" class="muted small"></p>
+    <div class="agent-summary muted small">
+      <p id="src-agent-origins" hidden></p>
+      <p id="src-agent-summary"></p>
+    </div>
     <div id="src-agent-list"><p class="muted">Wczytywanie…</p></div>
   </section>
 
@@ -203,6 +210,144 @@ const statusBadge = (status) =>
 
 const list = (value) => (Array.isArray(value) ? value : []);
 
+const trimmed = (value) => (typeof value === "string" ? value.trim() : "");
+
+// ---------------------------------------------------------------- origins and account groups
+// Pure functions (exported for the checks in frontend/tests). Every agent
+// inherits the mother's sources (origin "base"), industry classes add theirs
+// ("industry", origin_label: the level's name such as "E-commerce") and the
+// user adds their own ("user").
+
+/** A small tag saying where a source comes from; "" when the server did not say. */
+export function originTagHtml(origin, originLabel) {
+  if (!trimmed(origin)) return "";
+  const name = trimmed(originLabel) || label(SOURCE_ORIGIN, origin);
+  // The hidden comma keeps a screen reader from running the tag into the text after it
+  return `<span class="tag origin-tag origin-${token(origin)}"><span class="visually-hidden">Pochodzenie: </span>${esc(
+    name,
+  )}<span class="visually-hidden">,</span></span>`;
+}
+
+/**
+ * How many of an agent's sources come from the mother, from each industry
+ * level (in the server's order) and from the user, as plain text:
+ * "8 źródeł od agenta matki · 3 źródła branżowe (E-commerce) · 1 Twoje źródło".
+ * "" when no source carries an origin (an older server).
+ */
+export function originSummary(items) {
+  let base = 0;
+  let user = 0;
+  const levels = new Map(); // industry level name -> count
+  for (const s of list(items)) {
+    if (s?.origin === "base") base += 1;
+    else if (s?.origin === "user") user += 1;
+    else if (s?.origin === "industry") {
+      const name = trimmed(s.origin_label);
+      levels.set(name, (levels.get(name) || 0) + 1);
+    }
+  }
+  if (!base && !user && !levels.size) return "";
+  const parts = [];
+  if (base) parts.push(`${base} ${plural(base, "źródło", "źródła", "źródeł")} od agenta matki`);
+  for (const [name, n] of levels) {
+    parts.push(`${n} ${plural(n, "źródło branżowe", "źródła branżowe", "źródeł branżowych")}${name ? ` (${name})` : ""}`);
+  }
+  parts.push(user ? `${user} ${plural(user, "Twoje źródło", "Twoje źródła", "Twoich źródeł")}` : "brak Twoich źródeł");
+  return parts.join(" · ");
+}
+
+const ACCOUNT_GROUPS = [
+  {
+    origin: "base",
+    title: "Wspólne dla wszystkich agentów",
+    note: "Konta agenta matki, np. Google i Meta. Wystarczy podłączyć je raz, a korzystają z nich wszyscy agenci (wyjątki są opisane przy koncie).",
+  },
+  {
+    origin: "industry",
+    title: "Branżowe",
+    note: "Konta, które dodają agenci branżowi, np. sklepy internetowe w e-commerce. Przy każdym koncie widać, którzy agenci z niego korzystają.",
+  },
+];
+
+/**
+ * "Konta platform" split into the mother's accounts and the industry ones, in
+ * the server's order, empty groups left out. When no account says where it
+ * comes from (an older server) one untitled group keeps them all: a wrong
+ * split would put the shops among the accounts "for every agent".
+ */
+export function groupAccounts(accounts) {
+  const items = list(accounts);
+  if (!items.some((a) => trimmed(a?.origin))) return items.length ? [{ origin: "", title: "", note: "", items }] : [];
+  // The server's own default for an account it cannot place is the mother's
+  const originOf = (a) => (a?.origin === "industry" ? "industry" : "base");
+  return ACCOUNT_GROUPS.map((g) => ({ ...g, items: items.filter((a) => originOf(a) === g.origin) })).filter(
+    (g) => g.items.length,
+  );
+}
+
+/**
+ * The groups of "Konta platform" as HTML. cardHtml(account, level) renders one
+ * account card with an <h{level}>: 4 under a group's <h3>, 3 in the untitled list.
+ */
+export function accountGroupsHtml(accounts, cardHtml) {
+  return groupAccounts(accounts)
+    .map((g) => {
+      if (!g.title) return `<div class="account-list">${g.items.map((a) => cardHtml(a, 3)).join("")}</div>`;
+      const h = `acc-group-${token(g.origin)}-h`;
+      return `<section class="account-group" aria-labelledby="${h}">
+        <h3 id="${h}" class="subheading">${esc(g.title)}</h3>
+        <p class="muted small">${esc(g.note)}</p>
+        <div class="account-list">${g.items.map((a) => cardHtml(a, 4)).join("")}</div>
+      </section>`;
+    })
+    .join("");
+}
+
+/**
+ * What an account card lists under its description: the agent's tools once
+ * the connector is implemented, the planned ones of a connector still to build.
+ */
+export function accountTools(a) {
+  const implemented = Boolean(a?.implemented);
+  const items = list(implemented ? a.tools : a?.planned_tools).filter((t) => trimmed(t));
+  if (!items.length) return { heading: "", items, summary: "Opis" };
+  return implemented
+    ? { heading: "Narzędzia agenta", items, summary: "Opis i narzędzia agenta" }
+    : { heading: "Planowane narzędzia", items, summary: "Opis i planowane narzędzia" };
+}
+
+const TOOL_LINE = /^([a-z][a-z0-9_]*):\s+(.+)$/s;
+
+/** Tool lines ("ga4_breakdown: what it returns") as a list: "<code>ga4_breakdown</code> – what it returns". */
+export function toolListHtml(items) {
+  const li = (line) => {
+    const m = TOOL_LINE.exec(String(line));
+    return `<li>${m ? `<code>${esc(m[1])}</code> – ${esc(m[2])}` : esc(line)}</li>`;
+  };
+  return `<ul class="bullets tool-list">${list(items).map(li).join("")}</ul>`;
+}
+
+/**
+ * The usage line of an account card: an industry account names its agents; a
+ * mother's account says something only when some agent left it out (its
+ * profile narrowed the mother's sources), since its group promises every agent.
+ */
+export function accountUsageText(a) {
+  const usedBy = usedByText(a?.used_by);
+  if (a?.origin === "industry") return usedBy;
+  if (a?.used_by_all === false) return usedBy || "Nie korzysta z niego żaden agent.";
+  return "";
+}
+
+/** Plain text "Używa: „A”" / "Używają: „A” i „B”"; "" when no agent uses the account. */
+export function usedByText(names) {
+  const quoted = list(names)
+    .filter((n) => trimmed(n))
+    .map((n) => `„${trimmed(n)}”`);
+  if (!quoted.length) return "";
+  return `${quoted.length === 1 ? "Używa" : "Używają"}: ${joinList(quoted)}`;
+}
+
 // ---------------------------------------------------------------- user source form logic
 // Pure functions (exported for the checks in frontend/tests): `v` holds the
 // trimmed form values {name, type, url, description, enabled, header, secret,
@@ -265,6 +410,7 @@ export function mount(container, ctx, params) {
   const refs = {
     banner: $("src-banner"),
     agentSelect: $("src-agent"),
+    agentOrigins: $("src-agent-origins"),
     agentSummary: $("src-agent-summary"),
     agentList: $("src-agent-list"),
     connStatus: $("src-conn-status"),
@@ -380,9 +526,10 @@ export function mount(container, ctx, params) {
     const links = [s.homepage ? extLink(s.homepage, "strona") : "", info.docs_url ? extLink(info.docs_url, "dokumentacja API") : ""]
       .filter(Boolean)
       .join(" · ");
+    const origin = originTagHtml(s.origin, s.origin_label);
     return `<li class="source-card status-${token(s.status)}">
       <div class="source-head"><h3>${esc(s.name)}</h3>${statusBadge(s.status)}</div>
-      <p class="muted small">${esc(label(SOURCE_KIND, s.kind))}${links ? ` · ${links}` : ""}</p>
+      <p class="muted small">${origin ? `${origin} ` : ""}${esc(label(SOURCE_KIND, s.kind))}${links ? ` · ${links}` : ""}</p>
       <p class="small">${esc(head)}</p>
       ${hint}
       ${more}
@@ -399,6 +546,9 @@ export function mount(container, ctx, params) {
     }
     const counts = { ready: 0, needs_connection: 0, unavailable: 0 };
     for (const s of items) if (Object.hasOwn(counts, s.status)) counts[s.status] += 1;
+    const origins = originSummary(items);
+    refs.agentOrigins.textContent = origins;
+    refs.agentOrigins.hidden = !origins;
     refs.agentSummary.textContent = items.length
       ? `Gotowe: ${counts.ready} · wymaga połączenia: ${counts.needs_connection} · niedostępne: ${counts.unavailable}`
       : "";
@@ -423,6 +573,8 @@ export function mount(container, ctx, params) {
     } catch (err) {
       if (!alive || t !== agentToken) return;
       refs.agentList.removeAttribute("aria-busy");
+      refs.agentOrigins.textContent = "";
+      refs.agentOrigins.hidden = true;
       refs.agentSummary.textContent = "";
       refs.agentList.innerHTML = `<p class="status is-error">${esc(errorText(err))}</p>`;
     }
@@ -625,8 +777,10 @@ export function mount(container, ctx, params) {
     return missing ? `Brakuje: ${missing}.` : "Wymaga połączenia.";
   }
 
-  function accountHtml(a) {
+  /** One account card; level: its heading's level (4 inside a group of "Konta platform", 3 without groups). */
+  function accountHtml(a, level = 4) {
     const id = token(a.id);
+    const h = level === 3 ? "h3" : "h4";
     const stored = new Set(list(a.stored_keys));
     const oauth = new Set(list(a.oauth_fields));
     const fields = list(a.credential_fields);
@@ -656,15 +810,25 @@ export function mount(container, ctx, params) {
         } <button type="button" class="btn-link small" data-goto-connections="1">Przejdź do sekcji „Połączone konta”</button></p>`
       : "";
     const caps = list(a.capabilities);
-    const planned = list(a.planned_tools);
-    const about = `<details class="small"><summary>Opis i planowane narzędzia<span class="visually-hidden">: ${esc(a.name)}</span></summary>
+    // The agent's tools once the connector works, the planned ones before
+    const tools = accountTools(a);
+    const about = `<details class="small"><summary>${esc(tools.summary)}<span class="visually-hidden">: ${esc(a.name)}</span></summary>
       <p>${esc(a.description)}</p>
       ${caps.length ? `<p class="sublabel">Co zawiera</p><ul class="bullets">${caps.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
-      ${planned.length ? `<p class="sublabel">Planowane narzędzia</p><ul class="bullets">${planned.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+      ${tools.items.length ? `<p class="sublabel">${esc(tools.heading)}</p>${toolListHtml(tools.items)}` : ""}
       ${a.docs_url ? `<p>${extLink(a.docs_url, "Dokumentacja API")}</p>` : ""}
     </details>`;
+    // An industry account names its agents; a mother's account only the exceptions to "every agent"
+    const usage = accountUsageText(a);
+    const originLine =
+      a.origin === "industry"
+        ? `<p class="small muted">${originTagHtml(a.origin, a.origin_label)}${usage ? ` ${esc(usage)}` : ""}</p>`
+        : usage
+          ? `<p class="small muted">${esc(usage)}</p>`
+          : "";
     return `<article class="account subcard" data-account-card="${esc(a.id)}" id="acc-${id}" tabindex="-1" aria-labelledby="acc-${id}-h">
-      <div class="source-head"><h3 id="acc-${id}-h">${esc(a.name)}</h3>${statusBadge(a.status)}</div>
+      <div class="source-head"><${h} id="acc-${id}-h">${esc(a.name)}</${h}>${statusBadge(a.status)}</div>
+      ${originLine}
       <p class="small">${esc(accountStatusLine(a))}</p>
       ${oauthLine}
       ${about}
@@ -684,8 +848,9 @@ export function mount(container, ctx, params) {
       refs.accounts.innerHTML = unavailableHtml(accountsError);
       return;
     }
+    // "Wspólne dla wszystkich agentów" (the mother's: Google, Meta), then "Branżowe"
     refs.accounts.innerHTML = accounts.length
-      ? `<div class="account-list">${accounts.map(accountHtml).join("")}</div>`
+      ? accountGroupsHtml(accounts, accountHtml)
       : `<p class="muted">Brak kont do skonfigurowania.</p>`;
   }
 
@@ -702,7 +867,7 @@ export function mount(container, ctx, params) {
       return;
     }
     const tpl = document.createElement("template");
-    tpl.innerHTML = accountHtml(account);
+    tpl.innerHTML = accountHtml(account, old.closest(".account-group") ? 4 : 3);
     old.replaceWith(tpl.content);
   }
 

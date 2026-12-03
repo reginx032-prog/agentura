@@ -2,7 +2,9 @@
 
 Agenci AI do analizy trendów i decyzji marketingowych. Jeden **agent matka**
 (`BaseAgent`) to wspólny szablon: metodologia, kontrakt raportu, narzędzia
-i źródła danych. Każda branża dostaje własnego agenta, który po nim dziedziczy.
+i źródła danych, w tym konta Google i Meta, z których korzysta każda branża.
+Każda branża dostaje własnego agenta, który po nim dziedziczy i dokłada własne
+źródła (np. sklepy w e-commerce, Otomoto w motoryzacji).
 Użytkownicy logują się, łączą własne konta (Google, Meta) i dodają własne źródła.
 
 ## Uruchomienie
@@ -40,7 +42,8 @@ src/auth/              konta, hasła (argon2id), sesje, limity prób, audyt, szy
 src/auth/oauth/        połączenia kont Google i Meta (OAuth2 + PKCE)
 src/user_sources/      własne źródła użytkownika + klient HTTP chroniony przed SSRF
 src/storage/           SQLAlchemy: tabele, historia analiz, pamięć agentów
-src/industry_agents/   agenci branżowi = profil + opcjonalne haki
+src/industry_agents/   agenci branżowi = profil + własne źródła + opcjonalne haki
+   sources/            konektory branżowe (np. sklepy dla e-commerce)
 src/agentcore/         agent matka: pętla, prompt, kontrakt raportu, narzędzia,
                        źródła danych, providerzy modelu (Claude / demo)
 ```
@@ -64,23 +67,79 @@ src/agentcore/         agent matka: pętla, prompt, kontrakt raportu, narzędzia
 
 ### Źródła danych
 
+Źródła agenta matki (dziedziczy je każdy agent):
+
 | Źródło | Rodzaj | Dostęp |
 |---|---|---|
 | Internet (wyszukiwarka + `web_fetch`) | strony www | wbudowane |
 | Wikipedia: odsłony artykułów | zainteresowanie | wbudowane, wymaga `SOURCES_USER_AGENT` z kontaktem |
 | Eurostat (sprzedaż, e-commerce, inflacja, nastroje) | statystyki | wbudowane |
 | GUS Bank Danych Lokalnych | statystyki | wbudowane |
-| GA4, Google Ads | konto | logowanie Google (OAuth) |
-| Meta Ads | konto | logowanie Facebook (OAuth) lub token użytkownika systemowego |
-| Shopify, WooCommerce, PrestaShop | konto | klucze API (szyfrowane) |
-| Własne: strona www, RSS, CSV / arkusz Google, API JSON | dodane przez użytkownika | pobierane przez serwer z ochroną SSRF |
+| Google Analytics 4 | konto | logowanie Google (OAuth) albo klucz konta usługi |
+| Google Ads (wyniki kampanii + Planer słów kluczowych) | konto | logowanie Google (OAuth) |
+| Google Search Console | konto | logowanie Google (OAuth) |
+| Meta Ads (Facebook, Instagram) | konto | logowanie Facebook (OAuth) albo token użytkownika systemowego |
 
-Konektory kont są na razie szkieletem: przechowują dane dostępowe i pokazują
-status, a narzędzia do pobierania danych dojdą po kolei (`implemented = True`).
+Źródła dodane przez agentów branżowych:
 
-Nowy agent branżowy to profil (`AgentProfile`) i opcjonalnie własne narzędzia,
-źródła (`industry_sources()`), instrukcje i reguły raportu.
-Wzór: `src/industry_agents/ecommerce_fashion.py`.
+| Źródło | Kto dodaje | Dostęp |
+|---|---|---|
+| Shopify, WooCommerce, PrestaShop (szkielet: dane dostępowe i status, bez narzędzi) | `EcommerceAgent` (agenci e-commerce) | klucze API (szyfrowane) |
+
+Do tego każdy użytkownik dodaje własne źródła: strona www, RSS, CSV / arkusz
+Google, API JSON (pobierane przez serwer z ochroną SSRF).
+
+Konektory Google i Meta pobierają dane przez oficjalne API tylko do odczytu,
+z tokenem użytkownika odświeżanym przez serwer. Wyniki wracają do modelu jako
+szeregi gotowe do `calculate_trend` (dzień / tydzień / miesiąc, z oznaczeniem
+niepełnych okresów) albo zestawienia top N z porównaniem do poprzedniego okresu.
+
+### Źródła w klasach agentów
+
+Każda klasa agenta wymienia w `sources` tylko źródła, które sama dodaje.
+Agent dostaje źródła całej hierarchii klas: najpierw agenta matki, potem
+każdej klasy pośredniej, na końcu swoje. Podklasa rozszerza więc zestaw
+rodzica i nie może go przypadkiem zgubić. Przykład agenta motoryzacyjnego:
+
+```python
+# src/industry_agents/sources/otomoto.py
+class OtomotoSource(AccountSource):          # konto użytkownika (dane dostępowe w GUI)
+    id = "otomoto"                           # unikalne w całej platformie, prefiks nazw narzędzi
+    name = "Otomoto"
+    description = "Co mierzy i kiedy używać. Ograniczenia: ..."
+    credential_fields = [...]                # pola formularza w zakładce Źródła
+    implemented = True
+
+    def connector_tools(self):               # narzędzia otomoto_* (tylko do odczytu)
+        ...
+
+# src/industry_agents/automotive.py
+@registry.register
+class AutomotiveAgent(BaseAgent):
+    sources = (OtomotoSource,)               # + wszystko od agenta matki (Google, Meta, statystyki...)
+    sources_label = "Motoryzacja"
+    profile = AgentProfile(id="automotive", ...)
+```
+
+- Wspólny poziom branży to klasa bez profilu, np. `EcommerceAgent` ze
+  sklepami; `FashionEcommerceAgent(EcommerceAgent)` dziedziczy matkę i sklepy.
+- Źródło konta (`AccountSource`) agenta branżowego automatycznie pojawia się
+  w zakładce Źródła → „Konta platform” (grupa „Branżowe”) z formularzem danych
+  dostępowych. Jeśli łączy się przez logowanie Google lub Meta, deklaruje to
+  w `oauth = oauth_binding("google", [ZAKRES], oauth_refresh_token="refresh_token")`.
+- Rejestr sprawdza przy starcie: poprawne klasy źródeł, unikalne `id` w całej
+  platformie (dane dostępowe są zapisywane per `id`), znane identyfikatory
+  w `AgentProfile.data_sources` (to pole zawęża tylko źródła matki) i to, że
+  źródła deklarują tylko klasy agentów (nie zwykłe domieszki).
+- Narzędzie konektora bierze dane użytkownika (identyfikatory, klucze API) przez
+  `self.credential_values(ctx)`, a świeży token logowania Google lub Meta przez
+  `self.access(ctx)` (tylko źródła z `oauth`). Woła API przez `self.api` (token
+  tylko w nagłówku, bez przekierowań, błędy po polsku) i zwraca `source_result(...)`.
+  Szeregi oznacza `partial: true` dla okresów niepełnych; `calculate_trend` je pomija.
+  Adres sklepu wpisany przez użytkownika wolno pobierać tylko przez
+  `SafeHttpClient`, a jego pole musi mieć kontrolę w `DESTINATION_CHECKS`.
+
+Wzór agenta: `src/industry_agents/ecommerce_fashion.py`.
 
 ## Połączenia kont (OAuth)
 
@@ -89,9 +148,20 @@ Aplikacje rejestruje operator platformy:
 - **Google**: Google Cloud Console → Credentials → OAuth client (Web).
   Redirect URI: `{PUBLIC_BASE_URL}/api/connections/google/callback`.
   Zmienne: `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`.
-- **Meta**: Meta for Developers → aplikacja z Facebook Login.
+  W tym samym projekcie włącz Google Analytics Data API, Google Ads API
+  i Google Search Console API. Zakresy (analytics.readonly, adwords,
+  webmasters.readonly) są wrażliwe: zanim aplikację wypróbuje ktoś spoza listy
+  testerów, Google wymaga jej weryfikacji. Google Ads nie wymaga już tokenu
+  programisty (wycofany 9.09.2026): poziom dostępu ma projekt Google Cloud,
+  a Planer słów kluczowych potrzebuje poziomu Basic lub Standard
+  (wniosek w Cloud Console). Wersja API: `GOOGLE_ADS_API_VERSION` (domyślnie v26).
+- **Meta**: Meta for Developers → aplikacja z Facebook Login i Marketing API.
   Redirect URI: `{PUBLIC_BASE_URL}/api/connections/meta/callback`.
-  Zmienne: `META_APP_ID`, `META_APP_SECRET`, `META_GRAPH_VERSION`.
+  Zmienne: `META_APP_ID`, `META_APP_SECRET`, `META_GRAPH_VERSION`
+  (domyślnie v27.0; wersje Marketing API żyją około roku, v23.0 przestała
+  działać dla danych reklam 9.06.2026). Do kont reklamowych innych firm
+  aplikacja potrzebuje dostępu zaawansowanego do uprawnienia `ads_read`
+  (App Review).
 
 Bez tych zmiennych przyciski „Połącz” pokazują, czego brakuje.
 
@@ -161,8 +231,8 @@ Przy starcie aplikacja sprawdza, czy któryś klucz otwiera zapisane sekrety
 
 ## Plan dalszych prac
 
-- Konektory kont: GA4, Google Ads (w tym Planer słów kluczowych), Meta Ads, sklepy.
+- Konektory sklepów (Shopify, WooCommerce, PrestaShop) w agencie e-commerce.
+- Kolejni agenci branżowi z własnymi źródłami (np. motoryzacja z Otomoto).
 - Analizy w tle z podglądem na żywo (SSE); oś czasu już zbiera zdarzenia.
 - Potwierdzanie e-maila i reset hasła (wymaga wysyłki e-maili).
 - Plany i płatności (`User.plan`, miejsce na limity w `run_agent`).
-- Kolejni agenci branżowi.

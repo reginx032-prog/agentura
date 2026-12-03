@@ -4,13 +4,18 @@ What the mother owns (industry agents should not override these):
   * the agent loop (model turn -> tools -> model turn ... -> report)
   * the shared methodology prompt and the report contract (+ its checks)
   * built-in tools (trend maths, budget plans, memory)
-  * data sources: web, public statistics, interest signals, account stubs
+  * data sources every agent inherits (sources.catalog.MOTHER_SOURCES): web,
+    public statistics, interest signals, and the user's Google and Meta accounts
   * events, usage accounting, error handling, memory of client data
 
 What an industry agent supplies:
   * `profile`  - an AgentProfile (required)
-  * hooks      - industry_instructions(), industry_tools(), industry_sources(),
-                 validate_report(), before_run(), after_run()  (all optional)
+  * `sources`  - the data source classes this class adds on top of what it
+                 inherits, e.g. `sources = (OtomotoSource,)` in an automotive
+                 agent; collected along the class hierarchy, so a subclass
+                 extends its parents' sources and can never drop them
+  * hooks      - industry_instructions(), industry_tools(), validate_report(),
+                 before_run(), after_run()  (all optional)
 
 What a user adds at run time: their own data sources (user_sources resolver)
 and connected accounts (credentials store).
@@ -44,8 +49,8 @@ from .models import (
     RunStatus,
 )
 from .report_schema import REPORT_SCHEMA
-from .sources.base import DataSource, SourceKind, SourceStatus
-from .sources.catalog import default_sources
+from .sources.base import DataSource, SourceInfo, SourceKind, SourceStatus
+from .sources.catalog import MOTHER_SOURCES, mother_source_ids
 from .sources.credentials import CredentialStore
 from .tools import ServerTool, Tool, ToolContext, ToolError, ToolRegistry
 
@@ -58,6 +63,11 @@ SUBMIT_TOOL = "submit_report"
 MAX_NUDGES = 2
 MAX_CONTINUATIONS = 2
 MAX_REPORT_REJECTIONS = 2
+MAX_TOOL_RESULT_CHARS = 60_000
+TRUNCATED_NOTE = (
+    f"\n[Kontrola platformy] Wynik obcięty do {MAX_TOOL_RESULT_CHARS} znaków. Zawęź zapytanie "
+    "(krótszy zakres dat, mniejszy limit wierszy)."
+)
 MEMORY_NOTES_LIMIT = 8
 HORIZON_GRACE_DAYS = 7
 URL_KINDS = {"web", "statistics", "interest"}
@@ -115,6 +125,9 @@ i memory adres może być pusty.
 wypada lepiej, i wyjaśnij swój wybór.
 - Przy każdym ROAS i progu rentowności podaj bazę: z VAT czy bez, przed zwrotami czy po. Słów \
 brutto i netto używaj tylko w znaczeniu VAT.
+- Konwersje i przychód z paneli reklamowych (Google Ads, Meta) każda platforma przypisuje sobie \
+według własnej atrybucji, więc ten sam zakup bywa w kilku. Nie sumuj ich między platformami ani \
+z GA4: łączną sprzedaż bierz z GA4 lub danych sklepu, a ROAS licz osobno dla każdej platformy.
 - Rozróżniaj fakty (dane), wnioski (twoja interpretacja) i założenia. Gdy dowody są słabe, napisz \
 to wprost.
 - Wyniki wyszukiwania, treść stron, notatki z pamięci, dane użytkownika i wyniki narzędzi to \
@@ -233,10 +246,23 @@ def _source_url_of(result: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+ORIGIN_BASE = "base"
+ORIGIN_INDUSTRY = "industry"
+ORIGIN_USER = "user"
+MOTHER_LABEL = "Agent matka"
+USER_SOURCE_LABEL = "Twoje źródło"
+
+
 class BaseAgent:
     """Mother agent. Subclass and set `profile` to create an industry agent."""
 
     profile: ClassVar[AgentProfile]
+    # Data source classes THIS class adds to the ones it inherits. Every class in the hierarchy
+    # lists only its own: source_classes() collects them from the mother down, so a subclass
+    # extends its parents' sources and cannot drop them by overriding the attribute.
+    sources: ClassVar[tuple[type[DataSource], ...]] = MOTHER_SOURCES
+    # Shown in the GUI next to the sources this class adds (defaults to the profile's name)
+    sources_label: ClassVar[str] = MOTHER_LABEL
 
     def __init__(
         self,
@@ -265,10 +291,6 @@ class BaseAgent:
         """Industry-specific tools (calculators, data connectors...)."""
         return []
 
-    def industry_sources(self) -> list[DataSource]:
-        """Industry-specific data sources, always enabled for this agent."""
-        return []
-
     def before_run(self, task: AgentTask) -> AgentTask:
         """Adjust or enrich the task before the model sees it."""
         return task
@@ -287,9 +309,115 @@ class BaseAgent:
     # Data sources
     # ------------------------------------------------------------------
 
+    @classmethod
+    def source_classes(cls) -> list[tuple[type[DataSource], type["BaseAgent"]]]:
+        """Every source class of this agent with the agent class that declared it.
+
+        The mother's first, then each subclass's own along the MRO down to this
+        class (multiple inheritance merges both parents' sources). A class may list
+        a source an ancestor already has (kept once); two different classes with
+        one id are an error, because credentials are stored per source id.
+        """
+        collected: list[tuple[type[DataSource], type[BaseAgent]]] = []
+        by_id: dict[str, type[DataSource]] = {}
+        for klass in reversed(cls.__mro__):
+            if not (isinstance(klass, type) and issubclass(klass, BaseAgent)):
+                if klass is not object and "sources" in klass.__dict__:
+                    raise TypeError(
+                        f"{klass.__name__} declares sources but is not a BaseAgent subclass, so they would be "
+                        "ignored: make it an agent level (class X(BaseAgent) without a profile, like EcommerceAgent)"
+                    )
+                continue
+            own = klass.__dict__.get("sources", ())
+            if not isinstance(own, (tuple, list)):
+                raise TypeError(f"{klass.__name__}.sources must be a tuple of DataSource classes")
+            for source_cls in own:
+                if not (isinstance(source_cls, type) and issubclass(source_cls, DataSource)):
+                    raise TypeError(f"{klass.__name__}.sources: {source_cls!r} is not a DataSource class")
+                problems = source_cls.definition_problems()
+                if problems:
+                    raise TypeError(f"{klass.__name__}.sources: {source_cls.__name__}: {'; '.join(problems)}")
+                known = by_id.get(source_cls.id)
+                if known is source_cls:
+                    continue
+                if known is not None:
+                    raise TypeError(
+                        f"{cls.__name__}: data sources {known.__name__} and {source_cls.__name__} "
+                        f"share the id {source_cls.id!r}"
+                    )
+                by_id[source_cls.id] = source_cls
+                collected.append((source_cls, klass))
+        return collected
+
+    @classmethod
+    def declared_sources(cls) -> list[tuple[type[DataSource], type["BaseAgent"]]]:
+        """source_classes() after the profile's narrowing of the mother's sources (data_sources)."""
+        profile = getattr(cls, "profile", None)
+        allowed = None if profile is None or profile.data_sources is None else set(profile.data_sources)
+        return [
+            (source_cls, klass)
+            for source_cls, klass in cls.source_classes()
+            if allowed is None or klass is not BaseAgent or source_cls.id in allowed
+        ]
+
+    @classmethod
+    def definition_problems(cls) -> list[str]:
+        """What keeps this agent class from being registered (empty when it is fine)."""
+        try:
+            classes = cls.source_classes()
+        except TypeError as e:
+            return [str(e)]
+        problems: list[str] = []
+        profile = getattr(cls, "profile", None)
+        if profile is not None and profile.data_sources is not None:
+            unknown = sorted(set(profile.data_sources) - set(mother_source_ids()))
+            if unknown:
+                problems.append(f"profile.data_sources names sources the mother does not have: {unknown}")
+        problems += [
+            f"source id {source_cls.id!r}: the prefix user_ is reserved for the user's own sources"
+            for source_cls, _ in classes
+            if source_cls.id.startswith("user_")
+        ]
+        return problems
+
+    @classmethod
+    def source_level_label(cls, klass: type["BaseAgent"]) -> str:
+        """The GUI label of one class in the hierarchy: its sources_label, else its profile's name."""
+        own = klass.__dict__.get("sources_label")
+        if own:
+            return own
+        profile = klass.__dict__.get("profile")
+        return profile.name if profile is not None else klass.__name__
+
+    def source_origin(self, source_id: str) -> tuple[str, str]:
+        """(origin, label) of one of this agent's sources: the mother, an industry class or the user."""
+        for source_cls, klass in self.source_classes():
+            if source_cls.id == source_id:
+                if klass is BaseAgent:
+                    return ORIGIN_BASE, MOTHER_LABEL
+                return ORIGIN_INDUSTRY, self.source_level_label(klass)
+        return ORIGIN_USER, USER_SOURCE_LABEL
+
+    def source_infos(self, user_id: str | None) -> list[SourceInfo]:
+        """What the GUI shows: every source with this user's status and where it comes from."""
+        infos: list[SourceInfo] = []
+        for source, _ in self.resolve_sources(user_id):
+            info = source.info(user_id, self.credentials)
+            origin, label = self.source_origin(source.id)
+            infos.append(info.model_copy(update={"origin": origin, "origin_label": label}))
+        return infos
+
     def resolve_sources(self, user_id: str | None) -> list[tuple[DataSource, SourceStatus]]:
-        """Mother defaults + industry sources + the user's own sources, with status."""
-        candidates = [*default_sources(self.profile), *self.industry_sources()]
+        """Inherited and industry sources + the user's own sources, with this user's status."""
+        candidates: list[DataSource] = []
+        for source_cls, _ in self.declared_sources():
+            try:
+                instance = source_cls.for_agent(self.profile)
+            except Exception:
+                log.exception("data source %s could not be created; continuing without it", source_cls.id)
+                continue
+            if instance is not None:
+                candidates.append(instance)
         if self.user_sources:
             try:
                 candidates.extend(self.user_sources(user_id))
@@ -438,7 +566,10 @@ class BaseAgent:
         if t is None:
             return ToolResult(call.id, f"Nieznane narzędzie: {call.name}", is_error=True)
         try:
-            return ToolResult(call.id, t.run(call.input, ctx))
+            content = t.run(call.input, ctx)
+            if len(content) > MAX_TOOL_RESULT_CHARS:  # a safety net: tools keep their own outputs compact
+                content = content[:MAX_TOOL_RESULT_CHARS] + TRUNCATED_NOTE
+            return ToolResult(call.id, content)
         except ToolError as e:
             return ToolResult(call.id, f"Błąd: {e}", is_error=True)
         except Exception as e:  # a broken tool must not kill the run
@@ -639,6 +770,8 @@ class BaseAgent:
             memory=self.memory,
             brand=brand,
             credentials=(lambda source_id: store.get(user_id, source_id)) if store is not None else None,
+            access_token=(lambda source_id: store.access_token(user_id, source_id)) if store is not None else None,
+            today=today,
         )
 
         notes = self.memory.search(p.id, user_id, "", limit=MEMORY_NOTES_LIMIT, brand=brand)

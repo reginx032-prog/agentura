@@ -1,9 +1,14 @@
 """Example industry agent: fashion e-commerce.
 
 Use this file as the pattern for every new industry:
-  1. write an AgentProfile,
-  2. optionally add industry tools / sources / instructions / report checks,
-  3. register the class.
+  1. subclass BaseAgent (or a shared industry level such as EcommerceAgent),
+  2. write an AgentProfile,
+  3. optionally add data sources (`sources = (...)`), industry tools,
+     instructions and report checks,
+  4. register the class.
+
+Sources of this agent: the mother's (web, Wikipedia, Eurostat, GUS, Google
+Analytics, Google Ads, Search Console, Meta Ads) + EcommerceAgent's shops.
 """
 
 from __future__ import annotations
@@ -12,7 +17,6 @@ from typing import Any
 
 from agentcore import (
     AgentProfile,
-    BaseAgent,
     TaskTemplate,
     Tool,
     ToolContext,
@@ -20,6 +24,8 @@ from agentcore import (
     registry,
     tool,
 )
+
+from .ecommerce import EcommerceAgent
 
 VAT_PL = 1.23
 
@@ -93,7 +99,7 @@ def estimate_campaign(p: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
 
 @registry.register
-class FashionEcommerceAgent(BaseAgent):
+class FashionEcommerceAgent(EcommerceAgent):
     profile = AgentProfile(
         id="ecommerce-fashion",
         name="Strateg e-commerce: moda",

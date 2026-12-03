@@ -18,9 +18,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
-from agentcore.sources.accounts import ACCOUNT_SOURCES
+from agentcore import registry
+from agentcore.sources.credentials import CredentialError
+from agentcore.sources.google_analytics import GA4Source
 from auth import SecretBox, SecretError
-from auth.credentials import ACCOUNT_SOURCE_BY_ID, SOURCE_OAUTH
 from auth.oauth import OAuthError
 from auth.oauth.providers import pkce_challenge
 from auth.oauth.service import UNDECRYPTABLE_MESSAGE, hash_state
@@ -267,7 +268,7 @@ def test_providers_list_and_start_validation():
             "id": "google",
             "name": "Google",
             "configured": True,
-            "sources": ["ga4", "google_ads"],
+            "sources": ["ga4", "google_ads", "search_console"],
             "redirect_uri": f"{GUI}/api/connections/google/callback",
         },
         {
@@ -601,6 +602,53 @@ def test_access_token_is_refreshed_before_it_expires():
     assert len(fake.forms(GOOGLE_TOKEN, grant_type="refresh_token")) == 3
 
 
+def test_connectors_get_fresh_access_tokens_of_the_runs_users_connection():
+    c, fake = oauth_client()
+    csrf = register(c)
+    store, uid = services(c).credentials, user_id(c)
+    with pytest.raises(CredentialError, match="Połącz konto"):
+        store.access_token(uid, "ga4")  # nothing connected yet
+
+    fake.google_expires_in = 60  # due for a refresh: the store goes through OAuthService
+    assert gui_result(connect(c, csrf, fake)) == "connected=google"
+    token = store.access_token(uid, "ga4")
+    assert (token.token, dict(token.params), token.provider) == ("ya29.refreshed-1", {}, "google")
+    assert "ya29" not in repr(token)  # kept out of logs and tracebacks
+    with pytest.raises(CredentialError):
+        store.access_token(uid, "google_ads")  # this connection was not granted the adwords scope
+    with pytest.raises(CredentialError):
+        store.access_token(uid, "shopify")  # no OAuth flow serves it
+    with pytest.raises(CredentialError):
+        store.access_token(None, "ga4")
+    # Another user of the same server has no connection of their own
+    c.post("/api/auth/logout", headers=csrf_headers(csrf))
+    register(c, email="ola@example.com")
+    with pytest.raises(CredentialError):
+        store.access_token(user_id(c), "ga4")
+
+    # The provider is down: a temporary problem, the analysis can try again later
+    services(c).oauth.now = lambda: utcnow() + timedelta(hours=2)
+    fake.refresh_replies = [(503, {"error": "backendError"})]
+    with pytest.raises(CredentialError) as e:
+        store.access_token(uid, "ga4")
+    assert e.value.temporary is True
+    # Access revoked at Google: the user must connect again (not temporary)
+    fake.refresh_replies = [(400, {"error": "invalid_grant", "error_description": PROVIDER_ERROR_TEXT})]
+    with pytest.raises(CredentialError) as e:
+        store.access_token(uid, "ga4")
+    assert e.value.temporary is False and "Połącz konto ponownie" in e.value.message
+    assert PROVIDER_ERROR_TEXT not in e.value.message and fake.google_refresh not in e.value.message
+
+
+def test_meta_access_tokens_carry_the_appsecret_proof():
+    c, fake = oauth_client()
+    csrf = register(c)
+    assert gui_result(connect(c, csrf, fake, "meta", ("meta_ads",))) == "connected=meta"
+    token = services(c).credentials.access_token(user_id(c), "meta_ads")
+    proof = hmac.new(META_SECRET.encode(), fake.meta_long.encode(), hashlib.sha256).hexdigest()
+    assert (token.token, dict(token.params), token.provider) == (fake.meta_long, {"appsecret_proof": proof}, "meta")
+
+
 def test_concurrent_refreshes_of_one_connection_reach_the_provider_once():
     c, fake = oauth_client()
     csrf = register(c)
@@ -910,16 +958,17 @@ def test_ga4_needs_property_id_and_a_google_connection():
     assert source_status(c, "ga4") == "needs_connection"
 
     assert gui_result(connect(c, csrf, fake)) == "connected=google"
-    assert source_status(c, "ga4") == "unavailable"  # credentials complete, connector not built yet
+    complete = "ready" if GA4Source.implemented else "unavailable"  # credentials complete
+    assert source_status(c, "ga4") == complete
     ga4, ads = accounts(c)["ga4"], accounts(c)["google_ads"]
-    assert ga4["status"] == "unavailable" and ga4["connected"] is True and ga4["missing_credentials"] == []
+    assert ga4["status"] == complete and ga4["connected"] is True and ga4["missing_credentials"] == []
     assert (ga4["oauth_provider"], ga4["oauth_fields"]) == ("google", ["oauth_refresh_token"])
     assert ads["connected"] is False  # this Google connection was not granted the adwords scope
     uid = user_id(c)
     expected = {"property_id": "555000111", "oauth_refresh_token": fake.google_refresh}
     assert services(c).credentials.get(uid, "ga4") == expected  # what a connector would receive
     agent = services(c).agent_for(services(c).agents.get("ecommerce-fashion"))
-    assert dict((s.id, st.value) for s, st in agent.resolve_sources(uid))["ga4"] == "unavailable"
+    assert dict((s.id, st.value) for s, st in agent.resolve_sources(uid))["ga4"] == complete
 
     (conn,) = c.get("/api/connections").json()
     c.delete(f"/api/connections/{conn['id']}", headers=csrf_headers(csrf))
@@ -930,15 +979,29 @@ def test_account_views_follow_the_contract():
     c, _ = oauth_client()
     register(c)
     views = accounts(c)
-    assert list(views) == [cls.id for cls in ACCOUNT_SOURCES]
+    # The mother's accounts (every agent) first, then those industry agents add
+    assert list(views) == [cls.id for cls in registry.account_sources()]
+    assert list(views)[:4] == ["ga4", "google_ads", "search_console", "meta_ads"]
     expected = {
         "id", "name", "kind", "description", "capabilities", "status", "credential_fields", "missing_credentials",
-        "stored_keys", "oauth_provider", "oauth_fields", "connected", "planned_tools", "docs_url", "implemented",
+        "stored_keys", "oauth_provider", "oauth_fields", "connected", "planned_tools", "tools", "docs_url",
+        "implemented", "origin", "origin_label", "used_by", "used_by_all",
     }  # fmt: skip
     for view in views.values():
         assert set(view) == expected and view["kind"] == "account" and view["stored_keys"] == []
         assert set(view["credential_fields"][0]) == {"key", "label", "secret", "help", "required", "group"}
     assert (views["meta_ads"]["oauth_provider"], views["meta_ads"]["oauth_fields"]) == ("meta", ["access_token"])
+    assert (views["search_console"]["oauth_provider"], views["search_console"]["oauth_fields"]) == (
+        "google",
+        ["oauth_refresh_token"],
+    )
+    fashion = "Strateg e-commerce: moda"
+    for source_id in ("ga4", "google_ads", "search_console", "meta_ads"):  # inherited from the mother
+        assert (views[source_id]["origin"], views[source_id]["origin_label"]) == ("base", "Agent matka")
+        assert fashion in views[source_id]["used_by"] and views[source_id]["used_by_all"] is True
+    for source_id in ("shopify", "woocommerce", "prestashop"):  # added by the e-commerce level
+        assert (views[source_id]["origin"], views[source_id]["origin_label"]) == ("industry", "E-commerce")
+        assert views[source_id]["used_by"] == [fashion]
     assert (views["shopify"]["oauth_provider"], views["shopify"]["oauth_fields"]) == (None, ["oauth_refresh_token"])
     assert (views["woocommerce"]["oauth_provider"], views["woocommerce"]["oauth_fields"]) == (None, [])
 
@@ -971,7 +1034,8 @@ def test_put_credentials_validates_keys_and_stores_values_encrypted():
     assert r.status_code == 200
     view = r.json()
     assert view["stored_keys"] == ["property_id", "service_account_json"]
-    assert view["status"] == "unavailable" and view["missing_credentials"] == [] and view["connected"] is False
+    complete = "ready" if GA4Source.implemented else "unavailable"  # a key file is enough without a login
+    assert view["status"] == complete and view["missing_credentials"] == [] and view["connected"] is False
     assert "555000111" not in r.text and "BEGIN PRIVATE KEY" not in r.text
     dump = db_dump(c)
     assert "555000111" not in dump and "BEGIN PRIVATE KEY" not in dump
@@ -1037,11 +1101,22 @@ def test_values_that_are_not_text_get_a_polish_400_not_a_500():
     assert all(a["stored_keys"] == [] for a in accounts(c).values())
 
 
-def test_source_oauth_table_matches_the_account_sources():
-    for source_id, binding in SOURCE_OAUTH.items():
-        fields = {f.key: f for f in ACCOUNT_SOURCE_BY_ID[source_id].credential_fields}
+def test_oauth_bindings_of_every_agents_account_sources():
+    bound = {cls.id: cls.oauth for cls in registry.account_sources() if cls.oauth is not None}
+    assert {k: v.provider for k, v in bound.items()} == {
+        "ga4": "google",
+        "google_ads": "google",
+        "search_console": "google",
+        "meta_ads": "meta",
+        "shopify": None,
+    }
+    for cls in registry.account_sources():
+        binding = cls.oauth
+        if binding is None:
+            continue
+        fields = {f.key: f for f in cls.credential_fields}
         for key, token in binding.fields.items():
-            assert key in fields and fields[key].secret, (source_id, key)
+            assert key in fields and fields[key].secret, (cls.id, key)
             assert token in ("access_token", "refresh_token")
         assert binding.provider in (None, "google", "meta")
         assert bool(binding.scopes) == (binding.provider is not None)
@@ -1265,5 +1340,5 @@ def test_shop_addresses_are_validated_before_anything_is_stored():
 
 
 def test_every_destination_field_has_an_input_check():
-    declared = {key for cls in ACCOUNT_SOURCES for key in cls.destination_fields}
+    declared = {key for cls in registry.account_sources() for key in cls.destination_fields}
     assert declared == {"store_url", "shop_domain"} and declared <= set(DESTINATION_CHECKS)

@@ -57,6 +57,24 @@ def test_calculate_trend_uses_real_months_gaps_and_yoy():
     assert any("2 cykle" in w for w in out["warnings"])
 
 
+def test_calculate_trend_skips_periods_marked_partial():
+    series = [
+        {"period": "2026-09", "value": 100},
+        {"period": "2026-10", "value": 110},
+        {"period": "2026-11", "value": 121},
+        {"period": "2026-12", "value": 12, "partial": True},  # three days of a month: not a drop
+    ]
+    out = calculate_trend.handler({"label": "sesje", "series": series}, ctx())
+    assert out["points"] == 3 and out["last"] == {"period": "2026-11", "value": 121.0}
+    assert out["direction"] == "rising" and out["skipped_partial"] == ["2026-12"]
+    assert any("2026-12" in w for w in out["warnings"])
+    assert "skipped_partial" not in calculate_trend.handler({"label": "x", "series": series[:3]}, ctx())
+    with pytest.raises(ToolError, match="niepełnych"):
+        calculate_trend.handler({"label": "x", "series": [series[0], series[3]]}, ctx())
+    with pytest.raises(ToolError):
+        calculate_trend.handler({"label": "x", "series": ["2026-01", "2026-02"]}, ctx())
+
+
 def test_calculate_trend_rejects_duplicate_periods():
     with pytest.raises(ToolError):
         calculate_trend.handler({"label": "x", "series": [{"period": "2026-01", "value": 1}] * 2}, ctx())
@@ -123,6 +141,7 @@ def test_system_prompt_is_deterministic_and_layers_everything():
     assert "robocze heurystyki" in a  # profile knowledge is labelled as heuristics
     assert "estimate_campaign" in a  # industry instructions
     assert "submit_report" in a  # mother contract
+    assert "Nie sumuj ich między platformami" in a  # ad platforms each claim the same purchase
     assert "Eurostat" in a and "Niepodłączone konta" in a  # sources section
 
 
@@ -430,6 +449,22 @@ def test_agent_nudges_then_fails_without_report():
     _, run = run_scripted([[], [], []])
     assert run.status == RunStatus.failed
     assert "submit_report" in run.error
+
+
+def test_oversized_tool_results_are_cut_with_a_platform_note():
+    from agentcore.base_agent import MAX_TOOL_RESULT_CHARS
+
+    big = Tool("user_feed_read", "d", {"type": "object", "properties": {}}, lambda p, c: "x" * (MAX_TOOL_RESULT_CHARS + 500))
+
+    class Huge(_UserFeed):
+        def tools(self):
+            return [big]
+
+    provider = ScriptedProvider([[ToolCall("1", "user_feed_read", {})], [submit("2")]])
+    FashionEcommerceAgent(provider, user_sources=lambda u: [Huge()]).run(AgentTask(query="analiza", user_id="u1"))
+    (result,) = [b for b in provider.last_user_content(1) if b.get("type") == "tool_result"]
+    text = result["content"] if isinstance(result["content"], str) else json.dumps(result["content"])
+    assert "Wynik obcięty" in text and len(text) < MAX_TOOL_RESULT_CHARS + 400
 
 
 def test_tool_errors_do_not_kill_the_run():

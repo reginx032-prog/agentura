@@ -3,7 +3,10 @@
 install(app, services) plugs the module into the web app:
   * services.oauth       = OAuthService (start/callback/refresh/disconnect)
   * services.credentials = DbCredentialStore (typed credentials + OAuth-filled keys,
-                           used by every agent to decide which account sources are ready)
+                           used by every agent to decide which account sources are ready,
+                           and fresh access tokens for the connectors)
+Both read one AccountCatalog: the account sources of the mother and of every
+agent in services.agents (an industry agent's own accounts included).
   * the /api/connections and /api/accounts endpoints (webapi.routes.connections)
 """
 
@@ -23,10 +26,11 @@ if TYPE_CHECKING:
 def install(app: "FastAPI", services: "Services") -> None:
     from webapi.routes.connections import router  # the web layer depends on this package, not the reverse
 
-    from ..credentials import DbCredentialStore
+    from ..credentials import AccountCatalog, DbCredentialStore
 
-    services.oauth = OAuthService(services.settings, services.db, services.secrets, services.audit)
-    services.credentials = DbCredentialStore(services.db, services.secrets)
+    catalog = AccountCatalog.from_registry(services.agents)
+    services.oauth = OAuthService(services.settings, services.db, services.secrets, services.audit, catalog=catalog)
+    services.credentials = DbCredentialStore(services.db, services.secrets, catalog=catalog, tokens=services.oauth)
     app.include_router(router)
 
 
