@@ -22,6 +22,12 @@ class ToolContext:
     run_id: str
     user_id: str | None
     memory: "MemoryStore"
+    brand: str | None = None
+    # Per-run counters (e.g. how many notes this run saved)
+    saved_insights: int = 0
+    # This run's user's stored credentials for an account source (connectors
+    # read them here at call time; source instances are shared, never per user)
+    credentials: Callable[[str], dict[str, str] | None] | None = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Any]

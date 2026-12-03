@@ -1,199 +1,298 @@
-import { api } from "./api.js";
+// App shell: session state, hash router, top bar and global notices.
+// Views live in ./views/*.js and render into <main>.
+
+import { api, clearSession, onSessionChanged, onUnauthorized } from "./api.js";
+import { CHANNEL_NAME, SIGNED_OUT_NOTICE, createSessionSync } from "./session-sync.js";
+import { mountAuth } from "./views/auth.js";
+import * as accountView from "./views/account.js";
+import * as analysisView from "./views/analysis.js";
+import * as memoryView from "./views/memory.js";
+import * as sourcesView from "./views/sources.js";
+import { errorText } from "./views/util.js";
+
+const APP_NAME = "Agent Platform";
+const DEFAULT_ROUTE = "analiza";
+const ROUTES = {
+  analiza: { title: "Analiza", view: analysisView },
+  zrodla: { title: "Źródła danych", view: sourcesView },
+  pamiec: { title: "Pamięć agentów", view: memoryView },
+  konto: { title: "Konto", view: accountView },
+};
 
 const $ = (id) => document.getElementById(id);
-const state = { agents: [], agent: null };
 
-const esc = (s) =>
-  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const state = { user: null, health: null, agentsPromise: null };
+let current = null; // the mounted view: { name, instance }
+let previousUserId = null; // who was signed in before the last sign-out (memory only)
 
-const LABELS = {
-  high: "wysoki", medium: "średni", low: "niski",
-  rising: "rośnie", stable: "stabilny", declining: "spada", emerging: "wschodzący",
+// What the views get: the API, the signed-in user and a few shell services.
+const ctx = {
+  api,
+  get user() {
+    return state.user;
+  },
+  get health() {
+    return state.health;
+  },
+  /** Real model (costs money) unless the server says it runs the demo provider. */
+  isPaidProvider: () => state.health?.provider !== "demo",
+  /** Agents list, fetched once per session. */
+  agents() {
+    if (!state.agentsPromise) {
+      state.agentsPromise = api.agents().catch((err) => {
+        state.agentsPromise = null;
+        throw err;
+      });
+    }
+    return state.agentsPromise;
+  },
+  /**
+   * Fresh details of the signed-in user (never signs anyone in: ignored after a
+   * sign-out or an account switch). renewedSession: the server issued a new
+   * session (password change), so the other tabs resync.
+   */
+  setUser(user, { renewedSession = false } = {}) {
+    if (!state.user || !user || state.user.id !== user.id) return;
+    state.user = user;
+    renderUser();
+    if (renewedSession) tellOtherTabs("password");
+  },
+  notify,
+  signOut,
+  /** The account was deleted on the server: back to sign-in, other tabs follow. */
+  accountDeleted: () => signedOut("Konto zostało usunięte.", { tell: "logout" }),
 };
-// URLs come from the model (and indirectly from web pages it read):
-// only http(s) may become a link, never javascript: or data:.
-const safeUrl = (u) => {
+
+// ---------------------------------------------------------------- notices
+
+/** A dismissible message under the top bar; link must be an internal #/ link. */
+function notify(message, { kind = "info", link = null } = {}) {
+  const box = document.createElement("div");
+  box.className = `notice notice-${kind}`;
+  const text = document.createElement("p");
+  text.textContent = message;
+  if (link && typeof link.href === "string" && link.href.startsWith("#/")) {
+    const a = document.createElement("a");
+    a.href = link.href;
+    a.textContent = link.text;
+    a.addEventListener("click", () => box.remove());
+    text.append(" ", a);
+  }
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "btn-link small";
+  close.textContent = "Zamknij";
+  close.addEventListener("click", () => box.remove());
+  box.append(text, close);
+  $("notice").replaceChildren(box);
+}
+
+// ---------------------------------------------------------------- router
+
+function parseHash() {
+  const raw = location.hash.startsWith("#/") ? location.hash.slice(2) : "";
+  const q = raw.indexOf("?");
+  const name = (q === -1 ? raw : raw.slice(0, q)) || DEFAULT_ROUTE;
+  return { name, params: new URLSearchParams(q === -1 ? "" : raw.slice(q + 1)) };
+}
+
+function updateNav(name) {
+  for (const a of document.querySelectorAll("#main-nav a[data-route]")) {
+    if (a.dataset.route === name) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+}
+
+function unmountCurrent() {
   try {
-    const url = new URL(String(u));
-    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+    current?.instance?.unmount?.();
   } catch {
-    return null;
+    /* a broken view must not block navigation */
   }
-};
-
-const tag = (value, prefix = "") =>
-  `<span class="tag ${esc(value)}">${esc(prefix)}${esc(LABELS[value] ?? value)}</span>`;
-
-// ---------------------------------------------------------------- sidebar
-
-function renderAgents() {
-  $("agent-list").innerHTML = state.agents
-    .map(
-      (a) => `<li><button data-id="${esc(a.id)}" class="${state.agent?.id === a.id ? "active" : ""}">
-        ${esc(a.name)}<small>${esc(a.industry)}</small></button></li>`
-    )
-    .join("");
-  $("agent-list").querySelectorAll("button").forEach((b) =>
-    b.addEventListener("click", () => selectAgent(b.dataset.id))
-  );
+  current = null;
 }
 
-async function renderRuns() {
-  const runs = await api.runs();
-  $("run-list").innerHTML = runs.length
-    ? runs
-        .map(
-          (r) => `<li><button data-id="${esc(r.id)}">${esc(r.task.query.slice(0, 48))}
-          <small>${new Date(r.started_at).toLocaleString("pl-PL")} · ${r.status === "succeeded" ? "OK" : "błąd"}</small></button></li>`
-        )
-        .join("")
-    : `<li class="status">Brak analiz</li>`;
-  $("run-list").querySelectorAll("button").forEach((b) =>
-    b.addEventListener("click", async () => renderRun(await api.run(b.dataset.id)))
-  );
-}
-
-function selectAgent(id) {
-  state.agent = state.agents.find((a) => a.id === id);
-  renderAgents();
-  const a = state.agent;
-  $("agent-header").innerHTML = `<h1>${esc(a.name)}</h1><p>${esc(a.description)}</p>`;
-  $("templates").innerHTML = a.task_templates
-    .map((t) => `<button type="button" class="chip" data-q="${esc(t.query)}">${esc(t.label)}</button>`)
-    .join("");
-  $("templates").querySelectorAll(".chip").forEach((c) =>
-    c.addEventListener("click", () => ($("query").value = c.dataset.q))
-  );
-}
-
-// ---------------------------------------------------------------- run
-
-function readTask() {
-  let data = {};
-  const raw = $("data").value.trim();
-  if (raw) data = JSON.parse(raw); // throws -> shown to the user
-  const val = (id) => $(id).value.trim() || null;
-  return {
-    query: $("query").value.trim(),
-    context: {
-      brand: val("brand"), market: val("market"), horizon: val("horizon"),
-      budget: val("budget"), notes: val("notes"), data,
-    },
-  };
-}
-
-async function onSubmit(e) {
-  e.preventDefault();
-  if (!state.agent) return;
-  let task;
-  try {
-    task = readTask();
-  } catch (err) {
-    $("status").innerHTML = `<span class="error">Niepoprawny JSON w danych: ${esc(err.message)}</span>`;
+function route({ focus = false } = {}) {
+  if (!state.user) return;
+  let { name, params } = parseHash();
+  // Own keys only: "#/constructor" or "#/__proto__" are unknown routes, not Object.prototype
+  if (!Object.hasOwn(ROUTES, name)) {
+    history.replaceState(null, "", `#/${DEFAULT_ROUTE}`);
+    ({ name, params } = parseHash());
+  }
+  const def = ROUTES[name];
+  document.title = `${def.title} · ${APP_NAME}`;
+  updateNav(name);
+  if (current?.name === name && current.instance?.update) {
+    current.instance.update(params);
     return;
   }
-  $("run-btn").disabled = true;
-  $("status").textContent = "Agent pracuje… (z prawdziwym modelem to może potrwać kilka minut)";
-  $("result").innerHTML = "";
+  unmountCurrent();
+  const main = $("main");
+  main.replaceChildren();
   try {
-    const run = await api.startRun(state.agent.id, task);
-    renderRun(run);
-    $("status").textContent = "";
-    renderRuns();
+    current = { name, instance: def.view.mount(main, ctx, params) || {} };
   } catch (err) {
-    $("status").innerHTML = `<span class="error">${esc(err.message)}</span>`;
-  } finally {
-    $("run-btn").disabled = false;
+    main.innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "status is-error";
+    p.textContent = `Nie udało się wyświetlić tej strony: ${errorText(err)}`;
+    main.append(p);
+    current = { name, instance: {} };
   }
+  if (focus) main.querySelector("h1")?.focus();
 }
 
-// ---------------------------------------------------------------- report
+// ---------------------------------------------------------------- session
 
-function section(title, body) {
-  return body ? `<div class="card result"><h2>${title}</h2>${body}</div>` : "";
+function renderUser() {
+  const u = state.user;
+  const labelEl = $("user-label");
+  labelEl.textContent = u ? u.display_name || u.email : "";
+  labelEl.title = u ? u.email : "";
 }
 
-function list(items, fn) {
-  return items?.length ? `<div class="items">${items.map(fn).join("")}</div>` : "";
-}
-
-function renderRun(run) {
-  const r = run.report;
-  const timeline = `<ol class="timeline">${run.events
-    .map((ev) => `<li><code>${esc(ev.type)}</code> ${esc(ev.message)}</li>`)
-    .join("")}</ol>`;
-  const usage = run.usage;
-  const seconds = run.finished_at
-    ? Math.round((new Date(run.finished_at) - new Date(run.started_at)) / 1000)
-    : null;
-  const footer = `<p class="status">Agent ${esc(run.agent_id)} v${esc(run.agent_version)} · provider: ${esc(run.provider)}
-    · kroki modelu: ${usage.model_turns} · wyszukiwania: ${usage.web_search_requests}
-    · tokeny wej.: ${usage.input_tokens} (cache: odczyt ${usage.cache_read_input_tokens}, zapis ${usage.cache_creation_input_tokens})
-    · wyj.: ${usage.output_tokens}${seconds !== null ? ` · czas: ${seconds} s` : ""}</p>`;
-
-  if (!r) {
-    $("result").innerHTML =
-      section("Błąd", `<p class="error">${esc(run.error)}</p>`) + section("Przebieg", timeline);
+function renderProvider() {
+  const badge = $("provider-badge");
+  const provider = state.health?.provider;
+  if (!provider) {
+    badge.hidden = true;
     return;
   }
-
-  $("result").innerHTML = [
-    section("Podsumowanie", `<p class="summary">${esc(r.summary)}</p>`),
-    section(
-      "Rekomendacje",
-      list(
-        r.recommendations,
-        (x) => `<div class="item"><h3>${esc(x.title)}</h3><p>${esc(x.rationale)}</p>
-          <ul>${x.actions.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>
-          <div class="meta">${tag(x.priority, "priorytet: ")}${tag(x.confidence, "pewność: ")}
-          <span class="tag">${esc(x.timeframe)}</span>${x.kpis.map((k) => `<span class="tag">KPI: ${esc(k)}</span>`).join("")}</div></div>`
-      )
-    ),
-    section(
-      "Trendy",
-      list(
-        r.trends,
-        (t) => `<div class="item"><h3>${esc(t.name)}</h3><p>${esc(t.evidence)}</p>
-          <div class="meta">${tag(t.direction)}${tag(t.confidence, "pewność: ")}</div></div>`
-      )
-    ),
-    section("Wnioski", list(r.insights, (i) => `<div class="item"><h3>${esc(i.title)}</h3><p>${esc(i.detail)}</p></div>`)),
-    section("Ryzyka", list(r.risks, (x) => `<div class="item"><p><strong>${esc(x.risk)}</strong></p><p>${esc(x.mitigation)}</p></div>`)),
-    section(
-      "Źródła",
-      r.sources.length
-        ? `<ul>${r.sources
-            .map((s) => {
-              const href = safeUrl(s.url);
-              return href
-                ? `<li><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a></li>`
-                : `<li>${esc(s.title)} <span class="status">(${esc(s.url)})</span></li>`;
-            })
-            .join("")}</ul>`
-        : ""
-    ),
-    section("Założenia", r.assumptions.length ? `<ul>${r.assumptions.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : ""),
-    section("Przebieg pracy agenta", timeline + footer),
-  ].join("");
+  const demo = provider === "demo";
+  badge.hidden = false;
+  badge.classList.toggle("demo", demo);
+  badge.classList.toggle("live", !demo);
+  badge.textContent = demo ? "Tryb demo: bez modelu AI" : `Model AI: ${provider === "claude" ? "Claude" : provider}`;
 }
+
+function signedIn(user, { focus = true, tell = null } = {}) {
+  // A deep link (e.g. #/analiza?run=...) survives signing in again as the same
+  // person, never a switch to another account.
+  if (previousUserId && previousUserId !== user.id) history.replaceState(null, "", `#/${DEFAULT_ROUTE}`);
+  previousUserId = null;
+  state.user = user;
+  state.agentsPromise = null;
+  $("main-nav").hidden = false;
+  $("user-menu").hidden = false;
+  renderUser();
+  if (!location.hash.startsWith("#/")) history.replaceState(null, "", `#/${DEFAULT_ROUTE}`);
+  unmountCurrent();
+  route({ focus });
+  if (tell) tellOtherTabs(tell);
+}
+
+/** Forgets everything about the signed-in user: views, drafts, caches, notices. */
+function forgetUser() {
+  if (state.user) previousUserId = state.user.id;
+  state.user = null;
+  state.agentsPromise = null;
+  unmountCurrent();
+  for (const def of Object.values(ROUTES)) def.view.reset?.();
+  $("notice").replaceChildren();
+  renderUser();
+}
+
+/** Shows the sign-in screen and forgets everything about the previous user. */
+function signedOut(notice = "", { tell = null } = {}) {
+  clearSession();
+  forgetUser();
+  $("main-nav").hidden = true;
+  $("user-menu").hidden = true;
+  document.title = `Logowanie · ${APP_NAME}`;
+  mountAuth($("main"), { api, notice, onSignedIn: (user) => signedIn(user, { tell: "login" }) });
+  if (tell) tellOtherTabs(tell);
+}
+
+async function signOut() {
+  const button = $("logout-btn");
+  button.disabled = true;
+  try {
+    await api.logout();
+  } catch (err) {
+    if (err.status !== 401) {
+      button.disabled = false;
+      // The screen may already have moved on (the session ended or changed meanwhile)
+      if (state.user && !err.sessionChanged) notify(`Nie udało się wylogować: ${errorText(err)}`, { kind: "error" });
+      return;
+    }
+  }
+  button.disabled = false;
+  signedOut("Wylogowano.", { tell: "logout" });
+}
+
+// A 401 from any request: the session expired or was ended elsewhere.
+onUnauthorized(() => {
+  if (state.user) signedOut(SIGNED_OUT_NOTICE.expired, { tell: "expired" });
+});
+
+// ---------------------------------------------------------------- other tabs
+// See session-sync.js: every tab of this browser follows the one signed-in user.
+
+const sessionSync = createSessionSync({
+  me: () => api.me(), // also keeps the fresh CSRF token of the session it reports
+  currentUserId: () => state.user?.id ?? null,
+  onSameUser: (user) => ctx.setUser(user),
+  onOtherUser(user) {
+    const switched = Boolean(state.user);
+    if (switched) forgetUser(); // nothing of the previous account may stay on screen
+    signedIn(user, { focus: false });
+    if (switched) notify(`W innej karcie zalogowano się na inne konto (${user.email}). Widzisz teraz jego dane.`);
+  },
+  onSignedOut: (notice) => signedOut(notice),
+  channel: typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL_NAME) : null,
+});
+
+function tellOtherTabs(reason) {
+  sessionSync.tell(reason);
+}
+
+// The session cookie belongs to another user now (seen while refreshing a CSRF token)
+onSessionChanged(() => sessionSync.resync());
 
 // ---------------------------------------------------------------- boot
 
-async function boot() {
-  const health = await api.health();
-  const badge = $("provider-badge");
-  if (health.provider === "demo") {
-    badge.textContent = "Tryb demo: bez modelu AI";
-    badge.classList.add("demo");
-  } else {
-    badge.textContent = `Model: ${health.provider}`;
-    badge.classList.add("live");
-  }
-  state.agents = await api.agents();
-  renderAgents();
-  if (state.agents.length) selectAgent(state.agents[0].id);
-  $("task-form").addEventListener("submit", onSubmit);
-  renderRuns();
+function showFatal(err) {
+  const main = $("main");
+  main.innerHTML = "";
+  const box = document.createElement("section");
+  box.className = "card";
+  const h = document.createElement("h1");
+  h.textContent = "Nie udało się uruchomić aplikacji";
+  const p = document.createElement("p");
+  p.className = "status is-error";
+  p.textContent = errorText(err);
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn btn-primary";
+  retry.textContent = "Spróbuj ponownie";
+  retry.addEventListener("click", () => location.reload());
+  box.append(h, p, retry);
+  main.append(box);
 }
 
-boot().catch((err) => ($("status").innerHTML = `<span class="error">${esc(err.message)}</span>`));
+async function boot() {
+  $("logout-btn").addEventListener("click", () => signOut());
+  $("skip-link").addEventListener("click", () => $("main").focus());
+  window.addEventListener("hashchange", () => route({ focus: true }));
+
+  api
+    .health()
+    .then((health) => {
+      state.health = health;
+    })
+    .catch(() => {
+      state.health = null;
+    })
+    .finally(renderProvider);
+
+  try {
+    const me = await api.me();
+    signedIn(me.user, { focus: false });
+  } catch (err) {
+    if (err.status === 401) signedOut();
+    else showFatal(err);
+  }
+}
+
+boot();

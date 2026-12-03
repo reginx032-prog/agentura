@@ -1,102 +1,145 @@
 """HTTP API + static GUI.
 
-Run:  .venv\\Scripts\\python -m uvicorn webapi.app:app --app-dir src --reload
+Run (from the project root):
+    .venv\\Scripts\\python -m uvicorn webapi.app:app_factory --factory --app-dir src
+
+Run with a single worker until a shared run-slot store exists (runs are
+throttled in-process). Nothing happens at import time: settings, .env and the
+database are loaded by app_factory()/create_app().
 """
 
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, HTTPException
+import logging
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-import industry_agents  # noqa: F401  (registers industry agents)
-from agentcore import AgentProfile, AgentRegistry, AgentRun, AgentTask, InMemoryStore, MemoryStore
-from agentcore import registry as default_registry
-from agentcore.llm import LLMProvider, make_provider
+from agentcore.llm import LLMProvider
+from auth import AuthError
+from auth.passwords import HashingBusy
+from storage import Database
 
-from .auth import User, current_user
-from .config import Settings
-from .storage import InMemoryRunStore, RunStore
+from .config import ROOT, Settings, load_env_file
+from .routes import agents as agents_routes
+from .routes import auth as auth_routes
+from .security import BodySizeLimitMiddleware, OriginCheckMiddleware, SecurityHeadersMiddleware
+from .services import Services, build_services
+
+log = logging.getLogger(__name__)
 
 
-class AgentSummary(BaseModel):
-    id: str
-    name: str
-    industry: str
-    description: str
-    version: str
-    task_templates: list[dict]
-
-    @classmethod
-    def of(cls, p: AgentProfile) -> "AgentSummary":
-        return cls(
-            id=p.id,
-            name=p.name,
-            industry=p.industry,
-            description=p.description,
-            version=p.version,
-            task_templates=[t.model_dump() for t in p.task_templates],
-        )
+OPTIONAL_MODULES = ("oauth", "user_sources")
 
 
 def create_app(
     settings: Settings | None = None,
     *,
+    services: Services | None = None,
     provider: LLMProvider | None = None,
-    agents: AgentRegistry | None = None,
-    runs: RunStore | None = None,
-    memory: MemoryStore | None = None,
+    database: Database | None = None,
+    optional_modules: tuple[str, ...] = OPTIONAL_MODULES,
 ) -> FastAPI:
     settings = settings or Settings()
-    provider = provider or make_provider(settings.provider)
-    agents = agents or default_registry
-    runs = runs or InMemoryRunStore()
-    memory = memory or InMemoryStore()
+    settings.validate()
+    services = services or build_services(settings, provider=provider, database=database)
 
-    app = FastAPI(title="Agent Platform", version="0.1.0")
+    prod = settings.is_production
+    app = FastAPI(
+        title="Agent Platform",
+        version="0.2.0",
+        # No API schema or docs pages in production
+        openapi_url=None if prod else "/openapi.json",
+        docs_url=None if prod else "/docs",
+        redoc_url=None if prod else "/redoc",
+    )
+    app.state.services = services
+
+    # Optional modules: OAuth connections and user-defined sources.
+    _install_optional_modules(app, services, optional_modules)
+
+    app.include_router(auth_routes.router)
+    app.include_router(agents_routes.router)
+
+    @app.exception_handler(AuthError)
+    async def _auth_error(request: Request, exc: AuthError):
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        return JSONResponse({"detail": exc.message}, status_code=exc.status, headers=headers)
+
+    @app.exception_handler(HashingBusy)
+    async def _hashing_busy(request: Request, exc: HashingBusy):
+        return JSONResponse(
+            {"detail": "Serwer jest chwilowo przeciążony. Spróbuj ponownie za chwilę."},
+            status_code=503,
+            headers={"Retry-After": "3"},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI's shape (a list with loc/msg/type) but WITHOUT the submitted
+        # input: it could hold passwords, keys or tokens.
+        errors = []
+        for err in exc.errors()[:20]:
+            item: dict = {"type": err.get("type"), "loc": list(err.get("loc", ())), "msg": err.get("msg")}
+            ctx = {k: v for k, v in (err.get("ctx") or {}).items() if isinstance(v, (str, int, float, bool))}
+            if ctx:
+                item["ctx"] = ctx
+            errors.append(item)
+        return JSONResponse({"detail": errors}, status_code=422)
+
+    @app.get("/api/health")
+    def health() -> dict:
+        return {"status": "ok", "provider": services.provider.name}
+
+    # Middleware order: the last added runs first.
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+            allow_headers=["content-type", "x-csrf-token"],
         )
-
-    @app.get("/api/health")
-    def health() -> dict:
-        return {"status": "ok", "provider": provider.name}
-
-    @app.get("/api/agents", response_model=list[AgentSummary])
-    def list_agents(user: User = Depends(current_user)):
-        return [AgentSummary.of(p) for p in agents.profiles()]
-
-    @app.post("/api/agents/{agent_id}/runs", response_model=AgentRun)
-    def run_agent(agent_id: str, task: AgentTask, user: User = Depends(current_user)):
-        cls = agents.get(agent_id)
-        if cls is None:
-            raise HTTPException(404, "Nie ma takiego agenta")
-        task = task.model_copy(update={"user_id": user.id})
-        # Plan/credit checks for payments will go here.
-        run = cls(provider, memory=memory).run(task)
-        runs.save(run)
-        return run
-
-    @app.get("/api/runs", response_model=list[AgentRun])
-    def list_runs(user: User = Depends(current_user)):
-        return runs.list_for_user(user.id)
-
-    @app.get("/api/runs/{run_id}", response_model=AgentRun)
-    def get_run(run_id: str, user: User = Depends(current_user)):
-        run = runs.get(run_id)
-        if run is None or run.task.user_id != user.id:
-            raise HTTPException(404, "Nie ma takiego uruchomienia")
-        return run
+    app.add_middleware(OriginCheckMiddleware, allowed_origins=settings.allowed_origins)
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_body_bytes)
+    app.add_middleware(SecurityHeadersMiddleware, hsts=settings.cookie_secure)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
     if settings.frontend_dir.is_dir():
-        app.mount("/", StaticFiles(directory=settings.frontend_dir, html=True), name="frontend")
-
+        app.mount("/", FrontendFiles(directory=settings.frontend_dir, html=True), name="frontend")
     return app
 
 
-app = create_app()
+class FrontendFiles(StaticFiles):
+    """The static GUI; development-only folders (frontend/tests) are never served."""
+
+    HIDDEN = {"tests"}
+
+    async def get_response(self, path: str, scope):
+        first = path.replace("\\", "/").lstrip("/").split("/", 1)[0]
+        if first in self.HIDDEN:
+            raise StarletteHTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+
+def _install_optional_modules(app: FastAPI, services: Services, modules: tuple[str, ...]) -> None:
+    """Wire OAuth connections and user sources (each exposes install(app, services))."""
+    if "oauth" in modules:
+        from auth.oauth import install as install_oauth
+
+        install_oauth(app, services)
+    if "user_sources" in modules:
+        from user_sources import install as install_user_sources
+
+        install_user_sources(app, services)
+
+
+def app_factory() -> FastAPI:
+    load_env_file(ROOT / ".env")
+    logging.basicConfig(level=logging.INFO)
+    return create_app()

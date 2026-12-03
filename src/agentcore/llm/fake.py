@@ -1,52 +1,56 @@
 """Deterministic offline provider.
 
 Used by tests and by the GUI "demo mode" when no API credentials are set.
-It walks the real agent loop: calls tools, reads their results, then
-submits a report, so everything except the model itself is exercised.
+It walks the real agent loop (tools, report checks) without a model. It
+never invents data: without a usable series in the user's data it skips
+the trend calculation and says so in the report.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from datetime import date, timedelta
 from typing import Any
 
 from ..models import AgentProfile, Usage
 from ..tools import ServerTool, Tool
 from .base import LLMProvider, LLMTurn, ToolCall
 
-SAMPLE_SERIES = [
-    {"period": "2026-06", "value": 120},
-    {"period": "2026-07", "value": 135},
-    {"period": "2026-08", "value": 150},
-    {"period": "2026-09", "value": 149},
-    {"period": "2026-10", "value": 172},
-    {"period": "2026-11", "value": 190},
-]
+_HORIZON = re.compile(r"Horyzont analizy: od (\d{4}-\d{2}-\d{2}) do (\d{4}-\d{2}-\d{2})")
+_TODAY = re.compile(r"Data odniesienia[^:]*: (\d{4}-\d{2}-\d{2})")
+_QUERY = re.compile(r"^Zadanie: (.+)$", re.M)
+_DATA = re.compile(r"<data[^>]*>\s*(\{.*?\})\s*</data>", re.S)
 
 
-def _user_text(messages: list[dict[str, Any]]) -> str:
+def _first_user_text(messages: list[dict[str, Any]]) -> str:
     content = messages[0]["content"]
     if isinstance(content, str):
         return content
     return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
 
 
-def _series_from(text: str) -> list[dict[str, Any]]:
-    m = re.search(r"<data>\s*(\{.*?\})\s*</data>", text, re.S)
-    if m:
-        try:
-            data = json.loads(m.group(1))
-            series = data.get("series")
-            if isinstance(series, list) and len(series) >= 2:
-                return series
-        except json.JSONDecodeError:
-            pass
-    return SAMPLE_SERIES
+def _series_from(text: str) -> list[dict[str, Any]] | None:
+    m = _DATA.search(text)
+    if not m:
+        return None
+    try:
+        series = json.loads(m.group(1)).get("series")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    if isinstance(series, list) and len(series) >= 2:
+        return series
+    return None
+
+
+def _horizon(text: str) -> tuple[date, date]:
+    if m := _HORIZON.search(text):
+        return date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
+    today = date.fromisoformat(m.group(1)) if (m := _TODAY.search(text)) else date.today()
+    return today, today + timedelta(days=89)
 
 
 def _last_tool_results(messages: list[dict[str, Any]]) -> dict[str, str]:
-    """Map tool_use_id -> result content of the latest user message."""
     for msg in reversed(messages):
         if msg["role"] == "user" and isinstance(msg["content"], list):
             return {
@@ -70,86 +74,85 @@ class FakeProvider(LLMProvider):
         profile: AgentProfile,
     ) -> LLMTurn:
         turn = sum(1 for m in messages if m["role"] == "assistant")
-        usage = Usage(input_tokens=0, output_tokens=0, model_turns=1)
+        text = _first_user_text(messages)
+        series = _series_from(text)
         tool_names = {t.name for t in tools}
 
-        if turn == 0:
-            calls = [
-                ToolCall("demo_1", "recall_insights", {"query": ""}),
-                ToolCall(
-                    "demo_2",
-                    "calculate_trend",
-                    {"label": "Główna metryka", "series": _series_from(_user_text(messages))},
-                ),
-            ]
-            calls = [c for c in calls if c.name in tool_names]
-            return self._turn("tool_use", "Sprawdzam pamięć i liczę trend.", calls, usage)
+        if turn == 0 and series and "calculate_trend" in tool_names:
+            call = ToolCall("demo_trend", "calculate_trend", {"label": "Metryka z danych użytkownika", "series": series})
+            return self._turn("Liczę trend na danych użytkownika.", [call])
 
-        trend = json.loads(_last_tool_results(messages).get("demo_2", "{}") or "{}")
-        report = self._report(profile, _user_text(messages), trend)
-        call = ToolCall(f"demo_submit_{turn}", "submit_report", report)
-        return self._turn("tool_use", "Przygotowuję raport.", [call], usage)
+        raw = _last_tool_results(messages).get("demo_trend")
+        trend = json.loads(raw) if raw and raw.startswith("{") else None
+        report = self._report(profile, text, trend)
+        return self._turn("Przygotowuję raport.", [ToolCall(f"demo_submit_{turn}", "submit_report", report)])
 
     @staticmethod
-    def _turn(stop: str, text: str, calls: list[ToolCall], usage: Usage) -> LLMTurn:
-        content: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        content += [
-            {"type": "tool_use", "id": c.id, "name": c.name, "input": c.input} for c in calls
-        ]
+    def _turn(note: str, calls: list[ToolCall]) -> LLMTurn:
+        content: list[dict[str, Any]] = [{"type": "text", "text": note}]
+        content += [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.input} for c in calls]
         return LLMTurn(
-            stop_reason=stop,
+            stop_reason="tool_use",
             assistant_message={"role": "assistant", "content": content},
             tool_calls=calls,
-            text=text,
-            usage=usage,
+            text=note,
+            usage=Usage(model_turns=1),
+            model="demo",
         )
 
     @staticmethod
-    def _report(profile: AgentProfile, query: str, trend: dict[str, Any]) -> dict[str, Any]:
-        direction = trend.get("direction", "stable")
-        change = trend.get("pct_change_total")
+    def _report(profile: AgentProfile, text: str, trend: dict[str, Any] | None) -> dict[str, Any]:
+        start, end = _horizon(text)
+        query = m.group(1).strip() if (m := _QUERY.search(text)) else ""
         kpi = profile.key_kpis[0] if profile.key_kpis else "konwersja"
         channel = profile.channels[0] if profile.channels else "kanał główny"
-        return {
-            "summary": (
-                f"[TRYB DEMO: odpowiedź bez modelu AI] Agent „{profile.name}” "
-                f"przeanalizował zadanie. Metryka zmieniła się o {change}% "
-                f"(kierunek: {direction})."
-            ),
-            "trends": [
+        rec_end = min(start + timedelta(days=27), end)
+
+        trends: list[dict[str, Any]] = []
+        assumptions = [f"Zadanie: {query[:200]}", "Tryb demo: odpowiedź bez modelu AI, wyłącznie do testów interfejsu."]
+        sources: list[dict[str, Any]] = []
+        if trend:
+            direction = trend.get("direction", "stable")
+            trends.append(
                 {
-                    "name": trend.get("label", "Główna metryka"),
-                    "direction": direction if direction in ("rising", "stable", "declining") else "stable",
+                    "name": trend.get("label", "Metryka"),
+                    "direction": direction,
                     "evidence": (
-                        f"Zmiana {change}%, średnio {trend.get('avg_growth_per_period_pct')}% "
-                        f"na okres, zmienność {trend.get('volatility_cv_pct')}%."
+                        f"Zmiana {trend.get('pct_change_total')}% od {trend['first']['period']} do "
+                        f"{trend['last']['period']}; ostrzeżenia: {', '.join(trend.get('warnings', [])) or 'brak'}."
                     ),
+                    "evidence_type": "client_data",
                     "confidence": "medium",
                 }
-            ],
-            "insights": [
-                {
-                    "title": "Dane z narzędzia calculate_trend",
-                    "detail": f"Szczyt w okresie {trend.get('peak', {}).get('period')}.",
-                }
-            ],
+            )
+            sources.append({"title": "Dane od użytkownika", "url": "", "kind": "user_data"})
+            summary = f"[TRYB DEMO] Metryka z danych użytkownika: kierunek {direction}, zmiana {trend.get('pct_change_total')}%."
+        else:
+            direction = "stable"
+            assumptions.append("Brak szeregu czasowego w danych: obliczenie trendu pominięto.")
+            summary = "[TRYB DEMO] Brak danych liczbowych od użytkownika, więc nie policzono trendu."
+
+        return {
+            "summary": summary,
+            "horizon_start": start.isoformat(),
+            "horizon_end": end.isoformat(),
+            "trends": trends,
+            "insights": [{"title": "Przykładowy wniosek", "detail": "Tryb demo pokazuje układ raportu, a nie analizę."}],
             "recommendations": [
                 {
-                    "title": f"Zwiększ nakłady w kanale: {channel}",
-                    "rationale": "Przykładowa rekomendacja trybu demo, oparta na kierunku trendu.",
+                    "title": f"Przykład: test w kanale {channel}",
+                    "rationale": "Przykładowa rekomendacja trybu demo.",
                     "actions": ["Przesuń 10% budżetu testowo", "Ustaw test A/B na 2 tygodnie"],
                     "priority": "high" if direction == "rising" else "medium",
                     "confidence": "low",
-                    "kpis": [kpi],
-                    "timeframe": "2–4 tygodnie",
+                    "kpis": [f"{kpi}: cel do ustalenia do {rec_end.isoformat()}"],
+                    "timeframe": "4 tygodnie",
+                    "start_date": start.isoformat(),
+                    "end_date": rec_end.isoformat(),
                 }
             ],
-            "risks": [
-                {
-                    "risk": "Tryb demo nie korzysta z prawdziwego modelu.",
-                    "mitigation": "Ustaw ANTHROPIC_API_KEY i uruchom ponownie.",
-                }
-            ],
-            "sources": [],
-            "assumptions": [f"Zapytanie: {query[:120]}"],
+            "risks": [{"risk": "Tryb demo nie korzysta z modelu AI.", "mitigation": "Ustaw ANTHROPIC_API_KEY w .env."}],
+            "sources": sources,
+            "assumptions": assumptions,
+            "data_gaps": profile.required_data[:3] or ["Sprzedaż miesięczna z ostatnich 24 miesięcy"],
         }

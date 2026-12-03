@@ -3,57 +3,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Agent Platform: trendy i strategia marketingowa</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
 </head>
 <body>
+  <button type="button" id="skip-link" class="skip-link">Przejdź do treści</button>
+
   <header class="topbar">
-    <div class="brand">Agent Platform</div>
-    <span id="provider-badge" class="badge">…</span>
+    <div class="topbar-inner">
+      <a class="brand" href="#/analiza">Agent Platform</a>
+      <nav id="main-nav" class="main-nav" aria-label="Główna nawigacja" hidden>
+        <ul>
+          <li><a href="#/analiza" data-route="analiza">Analiza</a></li>
+          <li><a href="#/zrodla" data-route="zrodla">Źródła</a></li>
+          <li><a href="#/pamiec" data-route="pamiec">Pamięć</a></li>
+          <li><a href="#/konto" data-route="konto">Konto</a></li>
+        </ul>
+      </nav>
+      <div class="topbar-side">
+        <span id="provider-badge" class="badge" hidden></span>
+        <div id="user-menu" class="user-menu" hidden>
+          <span id="user-label" class="user-label"></span>
+          <button type="button" id="logout-btn" class="btn btn-secondary btn-small">Wyloguj</button>
+        </div>
+      </div>
+    </div>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <h2>Agenci</h2>
-      <ul id="agent-list" class="agent-list"></ul>
-      <h2>Historia</h2>
-      <ul id="run-list" class="run-list"></ul>
-    </aside>
+  <div id="notice" class="notice-area" role="status" aria-live="polite"></div>
 
-    <main class="main">
-      <section id="agent-header" class="agent-header"></section>
-
-      <form id="task-form" class="card form">
-        <div id="templates" class="chips"></div>
-
-        <label>Zadanie
-          <textarea id="query" rows="3" required placeholder="Np. Jakie trendy rosną w mojej kategorii i jak rozdzielić budżet na Q1?"></textarea>
-        </label>
-
-        <div class="grid">
-          <label>Marka<input id="brand" placeholder="np. Moja Marka"></label>
-          <label>Rynek<input id="market" placeholder="np. Polska, online"></label>
-          <label>Horyzont<input id="horizon" placeholder="np. 3 miesiące"></label>
-          <label>Budżet<input id="budget" placeholder="np. 20 000 PLN / mies."></label>
-        </div>
-
-        <label>Uwagi<input id="notes" placeholder="Cokolwiek, co agent powinien wiedzieć"></label>
-
-        <details>
-          <summary>Dane (opcjonalnie, JSON)</summary>
-          <textarea id="data" rows="5" spellcheck="false" placeholder='{"series": [{"period": "2026-09", "value": 120}, {"period": "2026-10", "value": 150}]}'></textarea>
-        </details>
-
-        <div class="actions">
-          <button id="run-btn" type="submit">Uruchom analizę</button>
-          <span id="status" class="status"></span>
-        </div>
-      </form>
-
-      <section id="result"></section>
-    </main>
-  </div>
-
-  <script type="module" src="app.js"></script>
+  <main id="main" class="page" tabindex="-1">
+    <p class="muted">Ładowanie…</p>
+    <noscript><p>Agent Platform wymaga włączonej obsługi JavaScriptu.</p></noscript>
+  </main>
 </body>
 </html>
